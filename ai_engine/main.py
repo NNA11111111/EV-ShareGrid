@@ -1,10 +1,9 @@
 """API HTTP cho lập lịch, so sánh thuật toán và dự báo lượt xe."""
 
-import subprocess
-from typing import Any, Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Awaitable, Callable
 import importlib.util
 import logging
-import sys
 from pathlib import Path
 from statistics import fmean, pstdev
 from time import perf_counter
@@ -20,16 +19,27 @@ from .schemas import (BenchmarkRequest, BenchmarkResponse, BenchmarkRun, Benchma
 from .optimizer_milp import BENCHMARK_SEED
 from .settings import (
     WORKERS,
+    SOLVER_PROCESSES,
     DEFAULT_TIME_BUDGET_MS,
     LARGE_SCENARIO_TIME_BUDGET_MS,
     SMALL_SCENARIO_REQUEST_LIMIT,
     DECOMPOSE_THRESHOLD,
     LOG_LEVEL,
 )
-from .service import ENGINES, evaluate, failure
+from .service import ENGINES, annotate_fallback, evaluate, failure
+from .worker_pool import get_pool
 
 VERSION = "0.1.0"
-app = FastAPI(title="EV ShareGrid AI Engine",version=VERSION)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    """Khởi động sẵn pool tiến trình giải khi chạy bằng uvicorn."""
+    get_pool(SOLVER_PROCESSES)
+    yield
+
+
+app = FastAPI(title="EV ShareGrid AI Engine",version=VERSION,lifespan=lifespan)
 LOG = logging.getLogger("uvicorn.error")
 LOG.setLevel(5 if LOG_LEVEL == 'trace' else LOG_LEVEL.upper())
 SCENARIOS = Path(__file__).parent/"data"/"scenarios"
@@ -61,46 +71,51 @@ async def unexpected(request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse({"detail":"Lỗi xử lý nội bộ","request_id":getattr(request.state,"request_id",None)},500)
 
 
+def _elapsed(start: float) -> float:
+    return (perf_counter()-start)*1000
+
+
 @app.post("/ai/optimize",response_model=OptimizeResponse)
 def optimize(body: OptimizeRequest, request: Request) -> OptimizeResponse:
-    """Tách solver sang tiến trình riêng và dừng hẳn khi hết hạn."""
+    """Giải trong pool tiến trình nạp sẵn; quá hạn thì kill worker đó và trả LLF.
+
+    solve_ms trả về là tổng thời gian thực của handler (gồm chờ worker, LLF dự phòng),
+    stage_ms ghi riêng từng phần để không báo 2 ms khi thực tế đã chờ hơn 10 s.
+    """
     request.state.cluster_id, request.state.input_version = body.cluster_id, body.input_version
     start = perf_counter()
     deadline = start + body.time_budget_ms / 1000 + 0.5
     try:
-        payload = b'{"snapshot":' + body.model_dump_json().encode("utf8") + b'}'
-        with subprocess.Popen(
-            [sys.executable, "-m", "ai_engine.service", SOLVER_ENTRY],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        ) as process:
-            try:
-                raw, _ = process.communicate(payload, timeout=max(0, deadline-perf_counter()))
-            except BaseException:
-                process.kill()
-                process.communicate()
-                raise
-            if process.returncode:
-                raise RuntimeError(f"Worker kết thúc với mã {process.returncode}")
+        raw = get_pool(SOLVER_PROCESSES).run(SOLVER_ENTRY, body.model_dump_json().encode("utf8"),
+                                             timeout=deadline-perf_counter())
         result = OptimizeResponse.model_validate_json(raw)
         if perf_counter() > deadline:
             raise TimeoutError("Hết thời gian trả kết quả")
-        return result
-    except (TimeoutError, subprocess.TimeoutExpired):
+        total = _elapsed(start)
+        return result.model_copy(update={"solve_ms": total, "stage_ms": {
+            **result.stage_ms, "worker": result.solve_ms, "dispatch": max(0.0, total-result.solve_ms)}})
+    except TimeoutError:
+        waited = _elapsed(start)
         LOG.warning("request_id=%s worker optimize hết thời gian, thử LLF", request.state.request_id)
         try:
+            mark = perf_counter()
             result = evaluate(body, solve_llf)
             if result.status != SolverStatus.ERROR:
+                reason = FallbackReason.TIME_BUDGET_EXHAUSTED
                 return result.model_copy(update={
                     "status": SolverStatus.FALLBACK,
-                    "fallback_reason": FallbackReason.TIME_BUDGET_EXHAUSTED,
+                    "fallback_reason": reason,
+                    "request_results": annotate_fallback(result.request_results, reason),
+                    "solve_ms": _elapsed(start),
+                    "stage_ms": {"worker_timeout": waited, "fallback_llf": _elapsed(mark)},
                 })
             LOG.warning("request_id=%s LLF không tạo được lịch hợp lệ", request.state.request_id)
         except Exception:
             LOG.exception("request_id=%s LLF thất bại sau khi worker hết thời gian", request.state.request_id)
-        return failure((perf_counter()-start)*1000, FallbackReason.TIME_BUDGET_EXHAUSTED)
+        return failure(_elapsed(start), FallbackReason.TIME_BUDGET_EXHAUSTED, {"worker_timeout": waited})
     except Exception as exc:
         LOG.warning("request_id=%s optimize thất bại: %s",request.state.request_id,type(exc).__name__)
-        return failure((perf_counter()-start)*1000)
+        return failure(_elapsed(start))
 
 
 @app.post("/ai/benchmark",response_model=BenchmarkResponse)
@@ -171,6 +186,7 @@ def health() -> dict[str, Any]:
         if importlib.util.find_spec(module):
             models.append(name)
     return dict(version=VERSION,algorithms=names,forecast_models=models, workers=WORKERS,
+                solver_processes=SOLVER_PROCESSES,
                 default_time_budget_ms=DEFAULT_TIME_BUDGET_MS,
                 large_scenario_time_budget_ms=LARGE_SCENARIO_TIME_BUDGET_MS,
                 small_scenario_request_limit=SMALL_SCENARIO_REQUEST_LIMIT,

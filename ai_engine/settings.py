@@ -32,6 +32,8 @@ def positive(name: str, default: int) -> int:
 
 
 WORKERS = positive("WORKERS", 1)
+# Số tiến trình giải nạp sẵn OR-Tools trong mỗi worker uvicorn (pool của /ai/optimize).
+SOLVER_PROCESSES = positive("SOLVER_PROCESSES", 2)
 DEFAULT_TIME_BUDGET_MS = positive("DEFAULT_TIME_BUDGET_MS", 10000)
 LARGE_SCENARIO_TIME_BUDGET_MS = positive("LARGE_SCENARIO_TIME_BUDGET_MS", 2000)
 SMALL_SCENARIO_REQUEST_LIMIT = 300

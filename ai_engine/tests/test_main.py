@@ -2,8 +2,7 @@
 
 import json
 from pathlib import Path
-from subprocess import TimeoutExpired
-from time import sleep
+from time import perf_counter, sleep
 from unittest.mock import MagicMock
 
 import pytest
@@ -67,21 +66,28 @@ def test_deadline(monkeypatch) -> None:
     monkeypatch.setattr(main,"SOLVER_ENTRY",__name__+":slow_solver")
     data=snapshot()
     data["time_budget_ms"]=20
+    pool=main.get_pool(main.SOLVER_PROCESSES)
+    before=set(pool.pids())
     response=client.post("/ai/optimize",json=data)
     assert response.status_code == 200
     result = response.json()
     assert (result["status"], result["algorithm"]) == ("FALLBACK", "LLF")
     assert result["fallback_reason"] == "TIME_BUDGET_EXHAUSTED"
     assert result["schedules"]
+    # solve_ms là thời gian thực: đã chờ worker tới hạn 20 ms + 0,5 s rồi mới chạy LLF.
+    assert result["solve_ms"] >= 500
+    assert result["stage_ms"]["worker_timeout"] >= 500
+    # Worker treo bị kill; pool sinh worker mới thay thế.
+    assert before - set(pool.pids())
 
 
 @pytest.fixture
 def timed_out_worker(monkeypatch):
-    worker = MagicMock()
-    worker.__enter__.return_value = worker
-    worker.communicate.side_effect = [TimeoutExpired("solver", 0.01), (b"", None)]
-    monkeypatch.setattr(main.subprocess, "Popen", MagicMock(return_value=worker))
-    return worker
+    """Pool báo quá hạn (worker đã bị kill bên trong pool.run)."""
+    pool = MagicMock()
+    pool.run.side_effect = TimeoutError("quá hạn")
+    monkeypatch.setattr(main, "get_pool", MagicMock(return_value=pool))
+    return pool
 
 
 def test_worker_timeout_returns_valid_llf(timed_out_worker) -> None:
@@ -93,8 +99,10 @@ def test_worker_timeout_returns_valid_llf(timed_out_worker) -> None:
     assert result["schedules"]
     assert result["kpi"]["cap_violations"] == 0
     assert result["kpi"]["interruptions"] == 0
-    timed_out_worker.kill.assert_called_once_with()
-    assert timed_out_worker.communicate.call_count == 2
+    timed_out_worker.run.assert_called_once()
+    assert set(result["stage_ms"]) == {"worker_timeout", "fallback_llf"}
+    assert all("thuật toán dự phòng LLF vì bộ giải chính hết ngân sách thời gian" in r["explanation"]
+               for r in result["request_results"])
 
 
 def test_worker_timeout_returns_error_if_llf_fails(monkeypatch, timed_out_worker) -> None:
@@ -136,3 +144,17 @@ def test_algorithm_catalog_matches_engines_and_health() -> None:
     for removed in ("MILP", "NSGA_II", "CP_SAT", "MASTER_LP"):
         response = client.post("/ai/benchmark", json={"scenario_id": "demo", "algorithms": [removed]})
         assert response.status_code == 422
+
+
+def test_pool_reuses_warm_worker_and_reports_wall_time() -> None:
+    """Hai lượt liên tiếp dùng lại tiến trình nạp sẵn; solve_ms >= thời gian trong worker."""
+    pool=main.get_pool(main.SOLVER_PROCESSES)
+    client.post("/ai/optimize",json=snapshot())
+    before=set(pool.pids())
+    start=perf_counter()
+    body=client.post("/ai/optimize",json=snapshot()).json()
+    elapsed=(perf_counter()-start)*1000
+    assert set(pool.pids())==before
+    assert body["status"]!="ERROR"
+    assert body["stage_ms"]["worker"]<=body["solve_ms"]<=elapsed
+    assert {"normalize","solve","build","dispatch"}<=set(body["stage_ms"])

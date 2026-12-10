@@ -102,6 +102,8 @@ class Solution:
     algorithm: Algorithm
     shortfall: dict[str, float] = field(default_factory=dict)
     fallback_reason: FallbackReason = FallbackReason.NONE
+    # Thời gian từng giai đoạn bên trong bộ giải, mili giây (ví dụ llf_seed, milp_cost).
+    stage_ms: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

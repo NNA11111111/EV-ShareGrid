@@ -152,7 +152,10 @@ def safe_solve(problem: NormProblem, solver_fn: Callable[[NormProblem], Solution
             if fallback:
                 left = max(0, int(problem.time_budget_ms - (perf_counter() - start) * 1000))
                 attempt = replace(problem, time_budget_ms=left)
+            mark = perf_counter()
             sol = solver(attempt)
+            if fallback:
+                sol = replace(sol, stage_ms={**sol.stage_ms, "fallback_llf": (perf_counter() - mark) * 1000})
             report = validate_solution(problem, sol)
             if sol.status in (SolverStatus.ERROR, SolverStatus.INFEASIBLE):
                 report = replace(report, ok=False, violations=report.violations + [
