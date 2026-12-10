@@ -160,14 +160,15 @@ Request mới · hủy/đổi giờ/SOC · đến muộn/về sớm · cổng/tr
 ### 6.6 Thuật toán benchmark (cùng scenario, seed, giá, giới hạn)
 | Thuật toán | Vai trò |
 |---|---|
-| **MILP_MPC** (CP-SAT_MPC) | Phương pháp đề xuất chính |
+| **MILP_MPC** | Phương pháp đề xuất chính (SCIP qua OR-Tools) |
 | **LP_MPC** | Biến thể nhanh cho cổng liên tục |
 | **LLF** | Fallback + warm-start |
 | **FCFS** | Baseline: đến trước sạc trước |
 | **EDF** | Baseline: deadline sớm nhất trước |
 | **EQUAL_SHARE** | Baseline: chia đều công suất |
 | **ASAP** | Mốc "không điều phối" (có thể vi phạm cap; chỉ để đối chiếu) |
-| **NSGA_II** | Phụ: biên Pareto (shortfall, cost, peak) cho kịch bản nhỏ |
+
+NSGA-II và CP-SAT **nằm ngoài phạm vi prototype** (chốt 10/12/2026): enum `Algorithm` của API chỉ gồm thuật toán chạy được thật, khớp `GET /health`.
 
 KPI: tổng shortfall, on-time rate, tổng chi phí, peak power, cap violations, fairness, fallback count, `solve_ms` (tách với API latency).
 

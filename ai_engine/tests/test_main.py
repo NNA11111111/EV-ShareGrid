@@ -110,8 +110,8 @@ def test_worker_timeout_returns_error_if_llf_fails(monkeypatch, timed_out_worker
 def test_benchmark() -> None:
     """Kịch bản file và inline đều trả bảng KPI."""
     for args in ({"scenario_id":"demo"},{"snapshot":snapshot()}):
-        body=client.post("/ai/benchmark",json=dict(**args,algorithms=["LLF","ASAP","NSGA_II"],repeats=2)).json()
-        assert len(body["results"])==4 and body["summary"][2]["status"]=="NOT_IMPLEMENTED"
+        body=client.post("/ai/benchmark",json=dict(**args,algorithms=["LLF","ASAP"],repeats=2)).json()
+        assert len(body["results"])==4 and len(body["summary"])==2
         assert body["summary"][0]["kpi"]["cap_violations"]==0
         assert body["summary"][0]["kpi"]["interruptions"] == 0
         assert body["summary"][0]["solve_ms_std"]>=0
@@ -124,3 +124,15 @@ def test_forecast() -> None:
     data=client.post("/ai/forecast",json=payload).json()
     assert data["model"]=="HOURLY_MEAN" and data["warnings"] and data["metrics"] is None
     assert len(data["predictions"])==24 and data["predictions"][0]["pred_arrivals"]==3
+
+
+def test_algorithm_catalog_matches_engines_and_health() -> None:
+    """Danh mục API, bộ giải và /health khớp nhau; không còn tên chưa cài đặt."""
+    from ai_engine.schemas import Algorithm
+    from ai_engine.service import ENGINES
+    names = {a.value for a in Algorithm}
+    assert names == set(ENGINES)
+    assert set(client.get("/health").json()["algorithms"]) == names
+    for removed in ("MILP", "NSGA_II", "CP_SAT", "MASTER_LP"):
+        response = client.post("/ai/benchmark", json={"scenario_id": "demo", "algorithms": [removed]})
+        assert response.status_code == 422

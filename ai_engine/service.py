@@ -15,7 +15,7 @@ from .schemas import Algorithm, FallbackReason, KPI, OptimizeRequest, OptimizeRe
 from .validator import safe_solve, validate_solution
 
 Solver = Callable[[NormProblem], Solution]
-ENGINES: dict[str, Solver] = dict(SOLVERS, MILP=solve_milp, MILP_MPC=solve_milp, LP_MPC=solve_lp)
+ENGINES: dict[str, Solver] = dict(SOLVERS, MILP_MPC=solve_milp, LP_MPC=solve_lp)
 
 
 def failure(ms: float, reason: FallbackReason = FallbackReason.SOLVER_ERROR) -> OptimizeResponse:
