@@ -123,20 +123,42 @@ def _time_interval(day: date, start: time | str, end: time | str, tz: Any) -> tu
     return interval_start, interval_end
 
 
-def _station_interval(station: Mapping[str, Any], start: datetime, end: datetime) -> tuple[datetime, datetime]:
+def _station_intervals(
+    station: Mapping[str, Any], start: datetime, end: datetime
+) -> list[tuple[datetime, datetime]]:
+    """Giờ mở cửa lặp hằng ngày, cắt theo horizon [start, end).
+
+    Trạm 06:00-22:00 với horizon 24 h bắt đầu 08:00 cho hai khoảng:
+    08:00-22:00 hôm nay và 06:00-08:00 ngày mai. Các khoảng chạm nhau được gộp.
+    """
     if station["is_24h"]:
-        return start, end
-    opening, closing = _time_interval(
-        start.date(), station["open_time"], station["close_time"], start.tzinfo
-    )
-    while closing <= start:
-        opening += timedelta(days=1)
-        closing += timedelta(days=1)
-    if end > closing:
-        raise ValueError(
-            f"Station {station['station_id']} is not 24h and the AI snapshot schema cannot represent recurring opening hours across this horizon"
-        )
-    return opening, closing
+        return [(start, end)]
+    intervals: list[tuple[datetime, datetime]] = []
+    day = start.date() - timedelta(days=1)
+    while day <= end.date():
+        opening, closing = _time_interval(day, station["open_time"], station["close_time"], start.tzinfo)
+        opening, closing = max(opening, start), min(closing, end)
+        if opening < closing:
+            if intervals and opening <= intervals[-1][1]:
+                intervals[-1] = (intervals[-1][0], max(intervals[-1][1], closing))
+            else:
+                intervals.append((opening, closing))
+        day += timedelta(days=1)
+    return intervals
+
+
+def snapshot_soc_pct(
+    soc_now: Any, delivered_kwh: Any, battery_kwh: Any, eta: Any
+) -> float | None:
+    """SOC hiện tại = SOC lúc đặt + điện lưới đã nạp × eta / dung lượng pin, tối đa 100.
+
+    Cùng công thức ngược với energy_needed_kwh = (soc_target - soc_now)/100 × pin / eta.
+    """
+    if soc_now is None or battery_kwh is None or float(battery_kwh) <= 0:
+        return None
+    efficiency = float(eta) if eta is not None and float(eta) > 0 else 1.0
+    gained = float(delivered_kwh or 0) * efficiency / float(battery_kwh) * 100.0
+    return max(0.0, min(100.0, float(soc_now) + gained))
 
 
 def _build_tariffs(
@@ -266,7 +288,7 @@ def build_cluster_snapshot(
         """
         SELECT cr.request_id, cr.station_id, cr.arrival_time, cr.departure_time,
                cr.battery_kwh_snapshot, cr.max_kw_snapshot, cr.energy_needed_kwh,
-               cr.priority_weight, cr.status, vm.connector_type,
+               cr.priority_weight, cr.status, vm.connector_type, cr.soc_now, cr.eta,
                COALESCE(delivered.energy_delivered_kwh, 0) AS energy_delivered_kwh,
                active_session.port_id AS locked_port_id
         FROM charging_request cr
@@ -317,6 +339,10 @@ def build_cluster_snapshot(
             "station_id": int(row["station_id"]),
             "connector_type": to_ai_connector(str(row["connector_type"])),
             "battery_capacity_kwh": float(row["battery_kwh_snapshot"]),
+            "current_soc_pct": snapshot_soc_pct(
+                row.get("soc_now"), row["energy_delivered_kwh"], row["battery_kwh_snapshot"], row.get("eta")
+            ),
+            "eta": float(row["eta"]) if row.get("eta") is not None else None,
             "vehicle_max_kw": float(row["max_kw_snapshot"]),
             "arrival_time": row["arrival_time"].astimezone(tz).isoformat(timespec="seconds"),
             "departure_time": row["departure_time"].astimezone(tz).isoformat(timespec="seconds"),
@@ -330,9 +356,7 @@ def build_cluster_snapshot(
     station_payloads = []
     for station in station_rows:
         station_id = int(station["station_id"])
-        opens, closes = _station_interval(station, now, horizon_end)
-        if closes <= opens:
-            raise ValueError(f"Invalid opening interval for station {station_id}")
+        intervals = _station_intervals(station, now, horizon_end)
         station_ports = []
         for port in port_rows:
             if int(port["station_id"]) != station_id:
@@ -365,13 +389,21 @@ def build_cluster_snapshot(
                 "max_power_kw": maximum,
                 "status": port_status,
             })
-        station_payloads.append({
+        station_payload: dict[str, Any] = {
             "station_id": station_id,
             "station_power_kw": float(station["station_power_kw"]),
-            "open_time": opens.isoformat(timespec="seconds"),
-            "close_time": closes.isoformat(timespec="seconds"),
             "ports": station_ports,
-        })
+        }
+        if len(intervals) == 1:
+            station_payload["open_time"] = intervals[0][0].isoformat(timespec="seconds")
+            station_payload["close_time"] = intervals[0][1].isoformat(timespec="seconds")
+        else:
+            # Nhiều khoảng theo ngày, hoặc danh sách rỗng khi trạm đóng suốt horizon.
+            station_payload["open_intervals"] = [
+                {"start_time": a.isoformat(timespec="seconds"), "end_time": b.isoformat(timespec="seconds")}
+                for a, b in intervals
+            ]
+        station_payloads.append(station_payload)
 
     previous_rows = _fetchall(
         cursor,

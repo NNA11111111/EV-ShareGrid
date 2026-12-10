@@ -47,7 +47,7 @@ def _intervals(problem: NormProblem, slots: list[int]) -> str:
     return ", ".join(spans)
 
 
-def _reason(p: NormProblem, r: NormRequest, use: _Usage, slots: range, pid: str | None) -> str:
+def _reason(p: NormProblem, r: NormRequest, use: _Usage, slots: list[int], pid: str | None) -> str:
     """Nêu giới hạn quan sát được trong cửa sổ xe có thể sạc."""
     if r.port_lost and not pid:
         return f"cổng khóa {r.locked_port_id} không hoạt động"
@@ -96,7 +96,7 @@ def _result(p: NormProblem, sol: Solution, rid: str, use: _Usage) -> RequestResu
         r = p.requests[rid]
         missing = snap(sol.shortfall.get(rid, max(0.0, r.remaining_kwh - allocated)))
         pid = sol.assign.get(rid)
-        slots = range(max(r.active_slots.start, p.first_mutable_slot), min(p.T, r.active_slots.stop))
+        slots = [t for t in r.active_slots if p.first_mutable_slot <= t < p.T]
         if rows:
             ts = sorted(rows)
             text = f"Cổng {pid} cấp {_number(allocated)} kWh trong {_intervals(p, ts)}"
@@ -119,7 +119,8 @@ def _result(p: NormProblem, sol: Solution, rid: str, use: _Usage) -> RequestResu
         else:
             text += f", đủ nhu cầu trước giờ rời {r.departure_time:%H:%M}."
     if src and src.current_soc_pct is not None and src.battery_capacity_kwh is not None:
-        soc = min(100.0, src.current_soc_pct + 100 * (allocated/src.battery_capacity_kwh))
+        eta = src.eta if src.eta is not None else 1.0
+        soc = min(100.0, src.current_soc_pct + 100 * (allocated*eta/src.battery_capacity_kwh))
     else:
         need = src.energy_needed_kwh if src else (p.requests[rid].remaining_kwh if rid in p.requests else 0)
         soc = min(100.0, 100*((allocated + delivered)/need)) if not is_zero(need) else 100.0
@@ -133,8 +134,10 @@ def build_explanation(problem: NormProblem, solution: Solution, request_id: str)
 
 
 def build_all_results(problem: NormProblem, solution: Solution) -> list[RequestResult]:
-    """SOC dùng mức pin tại snapshot và điện cấp thêm, giả định hiệu suất 100%.
+    """SOC = SOC tại snapshot + điện lưới cấp thêm × eta / dung lượng pin.
 
+    eta là hiệu suất sạc Backend gửi kèm (thiếu thì coi là 1), khớp công thức
+    energy_needed = (soc_target − soc_now)/100 × pin / eta, nên xe đủ nhu cầu đạt đúng soc_target.
     Khi thiếu dữ liệu pin, expected_soc là phần trăm đáp ứng nhu cầu toàn phiên:
     (đã nạp + cấp thêm) / nhu cầu, tối đa 100%; nhu cầu bằng 0 coi là 100%.
     """

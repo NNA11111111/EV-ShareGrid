@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Literal
+from typing import Iterable, Iterator, Literal
 
 from .settings import EPS_KW, is_zero, snap
 from .schemas import (
@@ -36,6 +36,63 @@ def slot_to_iso(slot: int, t0_time: datetime) -> str:
     return (t0_time + slot * STEP).isoformat()
 
 
+class SlotSet:
+    """Tập slot tăng dần có thể có khoảng trống, ví dụ giờ đóng cửa giữa hai ngày.
+
+    Hỗ trợ cùng giao diện với range mà solver dùng: in, len, lặp, start, stop.
+    """
+
+    __slots__ = ("values", "_lookup")
+
+    def __init__(self, values: Iterable[int]) -> None:
+        self.values = tuple(sorted(set(values)))
+        self._lookup = frozenset(self.values)
+
+    @property
+    def start(self) -> int:
+        return self.values[0] if self.values else 0
+
+    @property
+    def stop(self) -> int:
+        return self.values[-1] + 1 if self.values else 0
+
+    def __contains__(self, t: object) -> bool:
+        return t in self._lookup
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self.values)
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+    def __bool__(self) -> bool:
+        return bool(self.values)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, (SlotSet, range)):
+            return self.values == tuple(other)
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self.values)
+
+    def __repr__(self) -> str:
+        return f"SlotSet({list(self.values)})"
+
+
+Slots = range | SlotSet
+
+
+def make_slots(values: Iterable[int]) -> Slots:
+    """Trả range khi các slot liền nhau, SlotSet khi có khoảng trống."""
+    ordered = sorted(set(values))
+    if not ordered:
+        return range(0)
+    if ordered[-1] - ordered[0] + 1 == len(ordered):
+        return range(ordered[0], ordered[-1] + 1)
+    return SlotSet(ordered)
+
+
 @dataclass(slots=True)
 class Solution:
     """Nghiệm thưa của solver, chỉ ghi công suất dương tại các slot có sạc."""
@@ -61,10 +118,10 @@ class NormPort:
 
 @dataclass(frozen=True, slots=True)
 class NormStation:
-    """Trạm với khoảng slot mở cửa đầy đủ."""
+    """Trạm với các slot mở cửa trọn vẹn (có thể gồm nhiều khoảng theo ngày)."""
     station_id: str
     station_power_kw: float
-    open_slots: range
+    open_slots: Slots
     port_ids: tuple[str, ...]
 
 
@@ -79,7 +136,7 @@ class NormRequest:
     departure_time: datetime
     arrival_slot: int
     departure_slot: int
-    active_slots: range
+    active_slots: Slots
     remaining_kwh: float
     priority_weight: float
     status: RequestStatus
@@ -174,9 +231,10 @@ def normalize(req: OptimizeRequest) -> NormProblem:
     groups: dict[tuple[str, ConnectorType], list[str]] = {}
     for station in req.stations:
         sid = station.station_id
-        stations[sid] = NormStation(sid, station.station_power_kw,
-            range(clipped(station.open_time, "ceil"), clipped(station.close_time, "floor")),
-            tuple(p.port_id for p in station.ports))
+        opened = (t for start, stop in station.intervals()
+                  for t in range(clipped(start, "ceil"), clipped(stop, "floor")))
+        stations[sid] = NormStation(sid, station.station_power_kw, make_slots(opened),
+                                    tuple(p.port_id for p in station.ports))
         for p in station.ports:
             ports[p.port_id] = NormPort(p.port_id, sid, p.connector_type, p.control_type,
                                         p.min_power_kw, p.max_power_kw, p.status)
@@ -205,9 +263,11 @@ def normalize(req: OptimizeRequest) -> NormProblem:
         arrival = clipped(r.arrival_time, "ceil")
         departure = clipped(r.departure_time, "floor")
         opened = stations[r.station_id].open_slots
+        window = (range(max(arrival, opened.start), min(departure, opened.stop)) if isinstance(opened, range)
+                  else make_slots(t for t in opened if arrival <= t < departure))
         requests[r.request_id] = NormRequest(
             r.request_id, r.station_id, r.connector_type, r.vehicle_max_kw, r.arrival_time,
-            r.departure_time, arrival, departure, range(max(arrival, opened.start), min(departure, opened.stop)),
+            r.departure_time, arrival, departure, window,
             remaining, r.priority_weight, r.status, r.locked_port_id, ids, replacements,
             lost, min(r.vehicle_max_kw, maximum))
     previous: dict[tuple[str, str, int], float] = {}
