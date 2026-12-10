@@ -193,6 +193,8 @@ def health() -> dict[str, Any]:
         for backend,name in (("SCIP","MILP_MPC"),("GLOP","LP_MPC")):
             if pywraplp.Solver.CreateSolver(backend) is not None:
                 names.append(name)
+        if {"MILP_MPC","LP_MPC"} <= set(names):
+            names.append("MASTER_LP")
     except (ImportError,OSError):
         pass
     models=["HOURLY_MEAN"]

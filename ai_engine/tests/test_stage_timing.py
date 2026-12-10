@@ -28,7 +28,12 @@ def test_threshold_fallback_is_explained(monkeypatch) -> None:
 
     monkeypatch.setattr(optimizer_milp, "DECOMPOSE_THRESHOLD", 0)
     out = evaluate(sample(), optimizer_milp.solve)
-    assert (out.status, out.algorithm, out.fallback_reason) == ("FALLBACK", "LLF", "THRESHOLD_EXCEEDED")
-    assert "llf" in out.stage_ms
-    for result in out.request_results:
-        assert "Lịch tạo bằng thuật toán dự phòng LLF vì số request vượt ngưỡng" in result.explanation
+    # EV-N05: vượt ngưỡng thì chạy Master LP; nếu không tốt hơn LLF thì trả LLF kèm lý do thật.
+    assert out.fallback_reason != "THRESHOLD_EXCEEDED"
+    assert "llf_seed" in out.stage_ms
+    if out.status == "FALLBACK":
+        assert out.algorithm == "LLF"
+        for result in out.request_results:
+            assert "Lịch tạo bằng thuật toán dự phòng LLF vì" in result.explanation
+    else:
+        assert (out.status, out.algorithm) == ("FEASIBLE", "MASTER_LP")

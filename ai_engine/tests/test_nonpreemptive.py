@@ -51,7 +51,8 @@ def test_lp_dispatch_keeps_continuity_when_continuous_minimum_is_zero():
     data["stations"][0]["ports"] = data["stations"][0]["ports"][:1]
     p = problem(data)
     sol = solve_lp(p)
-    assert sol.algorithm == Algorithm.MILP_MPC
+    # LP_MPC cố định cổng theo LLF rồi vẫn giải bằng SCIP vì cần giữ khối sạc liền.
+    assert sol.algorithm == Algorithm.LP_MPC
     assert sol.shortfall["A"] == pytest.approx(0)
     slots = sorted(t for _, _, t in sol.power)
     assert slots == list(range(slots[0], slots[-1] + 1))

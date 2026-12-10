@@ -169,6 +169,12 @@ class NormProblem:
     previous_schedule: dict[tuple[str, str, int], float] = field(default_factory=dict)
     source_requests: dict[str, ChargingRequestIn] = field(default_factory=dict)
     prior_on_slot: dict[str, int] = field(default_factory=dict)
+    # Trần riêng từng slot cho bài toán con của Master LP; None nghĩa là dùng grid_limit_kw.
+    grid_limit_by_slot: tuple[float, ...] | None = None
+
+    def grid_cap(self, t: int) -> float:
+        """Trần công suất cụm (hoặc ngân sách trạm do Master LP cấp) tại slot t."""
+        return self.grid_limit_kw if self.grid_limit_by_slot is None else self.grid_limit_by_slot[t]
 
 
 def _minutes(clock: str) -> int:

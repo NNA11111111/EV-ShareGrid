@@ -585,6 +585,7 @@
           "enum": [
             "MILP_MPC",
             "LP_MPC",
+            "MASTER_LP",
             "LLF",
             "FCFS",
             "EDF",
@@ -887,6 +888,7 @@
           "enum": [
             "MILP_MPC",
             "LP_MPC",
+            "MASTER_LP",
             "LLF",
             "FCFS",
             "EDF",
@@ -1538,6 +1540,7 @@
           "enum": [
             "MILP_MPC",
             "LP_MPC",
+            "MASTER_LP",
             "LLF",
             "FCFS",
             "EDF",

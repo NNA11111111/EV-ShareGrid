@@ -142,7 +142,7 @@ def test_algorithm_catalog_matches_engines_and_health() -> None:
     names = {a.value for a in Algorithm}
     assert names == set(ENGINES)
     assert set(client.get("/health").json()["algorithms"]) == names
-    for removed in ("MILP", "NSGA_II", "CP_SAT", "MASTER_LP"):
+    for removed in ("MILP", "NSGA_II", "CP_SAT"):
         response = client.post("/ai/benchmark", json={"scenario_id": "demo", "algorithms": [removed]})
         assert response.status_code == 422
 

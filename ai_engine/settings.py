@@ -38,6 +38,10 @@ DEFAULT_TIME_BUDGET_MS = positive("DEFAULT_TIME_BUDGET_MS", 10000)
 LARGE_SCENARIO_TIME_BUDGET_MS = positive("LARGE_SCENARIO_TIME_BUDGET_MS", 2000)
 SMALL_SCENARIO_REQUEST_LIMIT = 300
 DECOMPOSE_THRESHOLD = positive("DECOMPOSE_THRESHOLD", 250)
+# Master LP: số luồng giải các trạm song song (SCIP nhả GIL khi giải) và số request tối đa
+# của một trạm để giải bằng MILP cổng cố định; trạm lớn hơn dùng LLF trong ngân sách được cấp.
+MASTER_LP_THREADS = positive("MASTER_LP_THREADS", min(4, os.cpu_count() or 1))
+STATION_MILP_LIMIT = positive("STATION_MILP_LIMIT", 80)
 # Gộp thời gian theo MPC trong MILP: giữ slot 15 phút trong MPC_FINE_HOURS giờ đầu,
 # phần sau gộp thành khối MPC_BLOCK_MINUTES phút (15 = không gộp). Lịch trả về vẫn theo slot 15 phút.
 MPC_BLOCK_MINUTES = int(os.getenv("MPC_BLOCK_MINUTES", "15"))

@@ -9,13 +9,13 @@ from typing import Callable
 from .baselines import SOLVERS, compute_kpi
 from .explainer import build_all_results
 from .normalizer import NormProblem, Solution, normalize, to_response_slots
-from .optimizer_milp import solve, solve_lp, solve_milp
+from .optimizer_milp import solve, solve_lp, solve_master_lp, solve_milp
 from .schemas import FallbackReason, KPI, OptimizeRequest, OptimizeResponse, RequestResult, SolverStatus
 from .settings import DECOMPOSE_THRESHOLD
 from .validator import safe_solve, validate_solution
 
 Solver = Callable[[NormProblem], Solution]
-ENGINES: dict[str, Solver] = dict(SOLVERS, MILP_MPC=solve_milp, LP_MPC=solve_lp)
+ENGINES: dict[str, Solver] = dict(SOLVERS, MILP_MPC=solve_milp, LP_MPC=solve_lp, MASTER_LP=solve_master_lp)
 
 FALLBACK_TEXT = {
     FallbackReason.THRESHOLD_EXCEEDED: f"số request vượt ngưỡng {DECOMPOSE_THRESHOLD} mà MILP giải kịp",

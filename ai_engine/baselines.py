@@ -134,7 +134,7 @@ def _allocate(p: NormProblem, algorithm: Algorithm) -> Solution:
                 active.sort(key=lambda r: (r.request_id not in last_on, -priorities[r.request_id],
                             deadlines[r.request_id] - remaining[r.request_id] / r.feasible_max_kw,
                             departures[r.request_id], arrivals[r.request_id], r.request_id))
-            grid = inf if asap else p.grid_limit_kw
+            grid = inf if asap else p.grid_cap(t)
             station_left: dict[str, float] = {}
             reserved: dict[str, float] = {}
             station_reserved: Counter[str] = Counter()
@@ -219,7 +219,7 @@ def _allocate(p: NormProblem, algorithm: Algorithm) -> Solution:
                     limits = _fill(local_bounds, p.stations[sid].station_power_kw)
                     rows.extend(entries)
                     bounds.extend((entry[2], limit) for entry, limit in zip(entries, limits))
-                for (r, port, _, _), kw in zip(rows, _fill(bounds, p.grid_limit_kw)):
+                for (r, port, _, _), kw in zip(rows, _fill(bounds, p.grid_cap(t))):
                     check()
                     if not is_leq(kw, 0, EPS_KW):
                         record(r, port, t, kw)
@@ -275,7 +275,7 @@ def _shift_to_cheaper(p: NormProblem, sol: Solution, end: float) -> int:
         if t < first and not is_leq(kw, 0, EPS_KW):
             started[rid] = t
     breaks = [t for t in range(max(1, first), p.T) if price[t] != price[t - 1]]
-    grid_left = [p.grid_limit_kw] * p.T
+    grid_left = [p.grid_cap(t) for t in range(p.T)]
     station_left = {sid: [s.station_power_kw] * p.T for sid, s in p.stations.items()}
     blocks: dict[str, list[tuple[int, float]]] = defaultdict(list)
     for (rid, pid, t), kw in sol.power.items():
@@ -517,7 +517,7 @@ def compute_kpi(problem: NormProblem, solution: Solution) -> KPI:
     n = len(fractions)
     squares = fsum(x*x for x in fractions)
     fairness = min(1.0, fsum(fractions)**2 / (n*squares)) if squares else float(not n)
-    violations = sum(not is_leq(v, problem.grid_limit_kw, EPS_KW) for v in grid.values())
+    violations = sum(not is_leq(v, problem.grid_cap(t), EPS_KW) for t, v in grid.items())
     violations += sum(not is_leq(v, problem.stations[s].station_power_kw, EPS_KW) for (s, _), v in stations.items())
     return KPI(total_shortfall_kwh=fsum(missing), total_cost_vnd=cost,
                peak_power_kw=max(grid.values(), default=0.0), fairness=fairness,
