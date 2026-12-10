@@ -512,14 +512,10 @@
     "OptimizeResponse": {
       "$defs": {
         "Algorithm": {
-          "description": "Tên thuật toán lập lịch được hỗ trợ trong hợp đồng API.",
+          "description": "Tên thuật toán lập lịch đang chạy được thật trong AI Engine.\n\nChỉ liệt kê thuật toán có bộ giải; NSGA-II và CP-SAT nằm ngoài phạm vi prototype.",
           "enum": [
-            "MILP",
             "MILP_MPC",
-            "NSGA_II",
-            "CP_SAT",
             "LP_MPC",
-            "MASTER_LP",
             "LLF",
             "FCFS",
             "EDF",
@@ -809,14 +805,10 @@
     "BenchmarkRequest": {
       "$defs": {
         "Algorithm": {
-          "description": "Tên thuật toán lập lịch được hỗ trợ trong hợp đồng API.",
+          "description": "Tên thuật toán lập lịch đang chạy được thật trong AI Engine.\n\nChỉ liệt kê thuật toán có bộ giải; NSGA-II và CP-SAT nằm ngoài phạm vi prototype.",
           "enum": [
-            "MILP",
             "MILP_MPC",
-            "NSGA_II",
-            "CP_SAT",
             "LP_MPC",
-            "MASTER_LP",
             "LLF",
             "FCFS",
             "EDF",
@@ -1395,14 +1387,10 @@
     "BenchmarkResponse": {
       "$defs": {
         "Algorithm": {
-          "description": "Tên thuật toán lập lịch được hỗ trợ trong hợp đồng API.",
+          "description": "Tên thuật toán lập lịch đang chạy được thật trong AI Engine.\n\nChỉ liệt kê thuật toán có bộ giải; NSGA-II và CP-SAT nằm ngoài phạm vi prototype.",
           "enum": [
-            "MILP",
             "MILP_MPC",
-            "NSGA_II",
-            "CP_SAT",
             "LP_MPC",
-            "MASTER_LP",
             "LLF",
             "FCFS",
             "EDF",
@@ -1448,7 +1436,7 @@
               "description": "Thuật toán yêu cầu."
             },
             "status": {
-              "description": "Trạng thái tổng hợp hoặc NOT_IMPLEMENTED.",
+              "description": "Trạng thái chung của các lượt chạy, hoặc MIXED khi khác nhau.",
               "title": "Status",
               "type": "string"
             },

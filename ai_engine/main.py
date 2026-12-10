@@ -118,9 +118,6 @@ def benchmark(body: BenchmarkRequest,request: Request) -> BenchmarkResponse:
     runs=[]
     summaries=[]
     for alg in body.algorithms:
-        if alg not in ENGINES:
-            summaries.append(BenchmarkSummary(algorithm=alg,status="NOT_IMPLEMENTED",actual_algorithms=[]))
-            continue
         batch=[]
         for i in range(body.repeats):
             token=BENCHMARK_SEED.set(body.seed)

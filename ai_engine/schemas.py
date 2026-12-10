@@ -98,14 +98,13 @@ class FallbackReason(str, Enum):
 
 
 class Algorithm(str, Enum):
-    """Tên thuật toán lập lịch được hỗ trợ trong hợp đồng API."""
+    """Tên thuật toán lập lịch đang chạy được thật trong AI Engine.
 
-    MILP = "MILP"
+    Chỉ liệt kê thuật toán có bộ giải; NSGA-II và CP-SAT nằm ngoài phạm vi prototype.
+    """
+
     MILP_MPC = "MILP_MPC"
-    NSGA_II = "NSGA_II"
-    CP_SAT = "CP_SAT"
     LP_MPC = "LP_MPC"
-    MASTER_LP = "MASTER_LP"
     LLF = "LLF"
     FCFS = "FCFS"
     EDF = "EDF"
@@ -415,7 +414,7 @@ class BenchmarkRun(APIModel):
 class BenchmarkSummary(APIModel):
     """Thống kê theo thuật toán trên các lượt chạy."""
     algorithm: Algorithm = Field(description="Thuật toán yêu cầu.")
-    status: str = Field(description="Trạng thái tổng hợp hoặc NOT_IMPLEMENTED.")
+    status: str = Field(description="Trạng thái chung của các lượt chạy, hoặc MIXED khi khác nhau.")
     actual_algorithms: list[Algorithm] = Field(description="Các thuật toán thực tế đã chạy.")
     kpi: KPI | None = Field(default=None, description="KPI trung bình, số vi phạm là giá trị lớn nhất qua các lượt.")
     solve_ms_mean: NonNegativeFloat | None = Field(default=None, description="Thời gian trung bình, ms.")
