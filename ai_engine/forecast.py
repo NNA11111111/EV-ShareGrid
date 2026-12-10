@@ -97,6 +97,38 @@ def _path(root: Path, cluster: str, name: str) -> Path:
     return root / hashlib.sha256(cluster.encode()).hexdigest() / (name+".joblib")
 
 
+def _holdout(name: str, items: list[tuple[datetime, int]], days: set[str], seed: int) -> dict[str, float]:
+    """MAE/RMSE trên 20% giờ cuối, dự báo đệ quy theo từng cửa sổ tối đa 24 giờ (time-series split)."""
+    cut = min(len(items)-1,max(1,int(.8*len(items))))
+    past = dict(items[:cut])
+    estimator = _fit(name,past,days,seed)
+    errors = []
+    for start in range(cut,len(items),24):
+        block = items[start:start+24]
+        simulated = past.copy()
+        for t,y in block:
+            yhat = _one(name,estimator,t,simulated,days)
+            errors.append(yhat-y)
+            simulated[t] = yhat
+        past.update(block)
+    return dict(mae=float(np.mean(np.abs(errors))),rmse=math.sqrt(float(np.mean(np.square(errors)))))
+
+
+def train_many(history: History, cluster_id: str, models: Iterable[str] = NAMES, *,
+               holidays: Iterable[str | date] | None = None, models_dir: Path = MODELS,
+               seed: int = 42) -> dict[str, Any]:
+    """Huấn luyện nhiều model trên cùng lịch sử; luôn gồm Hourly Mean làm mốc so sánh."""
+    names = list(dict.fromkeys(["HOURLY_MEAN", *models]))
+    data = _series(history, cluster_id)
+    results = []
+    for name in names:
+        out = train(history, name, cluster_id, holidays=holidays, models_dir=models_dir, seed=seed)
+        results.append(dict(requested_model=name, **out))
+    best = min(results, key=lambda r: (r["metrics"]["mae"], r["model"] != "HOURLY_MEAN"))
+    return dict(cluster_id=cluster_id, trained_hours=len(data), trained_until=max(data).isoformat(),
+                best_model=best["model"], results=results)
+
+
 def train(history: History, algorithm: str, cluster_id: str | None = None, *,
           holidays: Iterable[str | date] | None = None, models_dir: Path = MODELS,
           seed: int = 42) -> dict[str, Any]:
@@ -116,19 +148,7 @@ def train(history: History, algorithm: str, cluster_id: str | None = None, *,
     name = algorithm if len(data)>=336 else "HOURLY_MEAN"
     notice = [] if name==algorithm else ["Dưới 336 giờ quan sát, dùng Hourly Mean."]
     items = list(data.items())
-    cut = min(len(items)-1,max(1,int(.8*len(items))))
-    past = dict(items[:cut])
-    estimator = _fit(name,past,days,seed)
-    errors = []
-    for start in range(cut,len(items),24):
-        block = items[start:start+24]
-        simulated = past.copy()
-        for t,y in block:
-            yhat = _one(name,estimator,t,simulated,days)
-            errors.append(yhat-y)
-            simulated[t] = yhat
-        past.update(block)
-    metrics = dict(mae=float(np.mean(np.abs(errors))),rmse=math.sqrt(float(np.mean(np.square(errors)))))
+    metrics = _holdout(name,items,days,seed)
     # Chỉ so sánh MAE khi các model đánh giá cùng lịch sử và cùng cửa sổ.
     signature = hashlib.sha256(repr(items).encode()).hexdigest()
     artifact = dict(model=name,estimator=_fit(name,data,days,seed),metrics=metrics,
@@ -173,7 +193,9 @@ def forecast(cluster_id: str, history: History, horizon_hours: int = 24,
     else:
         notices.append("Dưới 14 ngày quan sát." if len(data)<336 else "Chưa có artifact phù hợp.")
         notices[-1] += " Dùng Hourly Mean từ lịch sử hiện tại."
-        name,days,metrics = "HOURLY_MEAN",_holidays(holidays),None
+        name,days = "HOURLY_MEAN",_holidays(holidays)
+        # Vẫn đo sai số holdout của Hourly Mean khi đủ dữ liệu để chia, để dashboard có mốc so sánh.
+        metrics = _holdout(name,list(data.items()),days,42) if len(data)>=24 else None
         estimator = _fit(name,data,days,42)
     predictions = []
     for i in range(1,horizon_hours+1):

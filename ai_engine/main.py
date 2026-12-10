@@ -14,7 +14,8 @@ from fastapi.responses import JSONResponse
 
 from .baselines import solve_llf
 from .schemas import (BenchmarkRequest, BenchmarkResponse, BenchmarkRun, BenchmarkSummary,
-                      FallbackReason, ForecastRequest, ForecastResponse, KPI, OptimizeRequest,
+                      FallbackReason, ForecastRequest, ForecastResponse, ForecastTrainRequest,
+                      ForecastTrainResponse, KPI, OptimizeRequest,
                       OptimizeResponse, SolverStatus)
 from .optimizer_milp import BENCHMARK_SEED
 from .settings import (
@@ -168,6 +169,18 @@ def forecast_api(body: ForecastRequest,request: Request) -> ForecastResponse:
     from .forecast import forecast
     request.state.cluster_id=body.cluster_id
     return ForecastResponse.model_validate(forecast(body.cluster_id,body.history,body.horizon_hours,body.model))
+
+
+@app.post("/ai/forecast/train",response_model=ForecastTrainResponse)
+def forecast_train_api(body: ForecastTrainRequest,request: Request) -> ForecastTrainResponse:
+    """Huấn luyện lại Hourly Mean + các model yêu cầu, lưu artifact và trả MAE/RMSE."""
+    from .forecast import train_many
+    request.state.cluster_id=body.cluster_id
+    try:
+        result=train_many(body.history,body.cluster_id,[m.value for m in body.models],seed=body.seed)
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from exc
+    return ForecastTrainResponse.model_validate(result)
 
 
 @app.get("/health")

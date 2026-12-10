@@ -278,6 +278,12 @@ class ApiClient extends ChangeNotifier {
         body: {'cluster_id': clusterId, 'horizon_hours': 24, 'model': model},
       ).timeout(const Duration(seconds: 20));
 
+  /// Huấn luyện lại Hourly Mean + Random Forest + XGBoost cho một cụm.
+  Future<Map<String, dynamic>> trainForecast(int clusterId) => postJson(
+    '/api/v1/admin/forecast/train',
+    body: {'cluster_id': clusterId},
+  ).timeout(const Duration(seconds: 130));
+
   Future<List<Map<String, dynamic>>> getStations({
     double? lat,
     double? lng,
