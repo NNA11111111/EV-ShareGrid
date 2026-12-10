@@ -2,16 +2,16 @@
 
 EV ShareGrid là nguyên mẫu điều phối sạc xe điện tại Đà Nẵng cho Smart Campus 2026 – ISSCEI. Hệ thống xếp lịch sạc theo cửa sổ đỗ xe, công suất cổng, trần công suất cụm và biểu giá.
 
-Trong chủ đề WEFE, dự án tập trung vào năng lượng và giao thông thông minh. Việc điều phối giờ sạc giúp đánh giá khả năng giảm đỉnh tải và tận dụng khung giờ giá thấp hơn trên hạ tầng hiện có.
+Lĩnh vực dự thi là **b) Năng lượng xanh & Giao thông thông minh**. Việc điều phối giờ sạc giúp đánh giá khả năng giảm đỉnh tải và tận dụng khung giờ giá thấp hơn trên hạ tầng hiện có. Ràng buộc công suất chỉ gồm trần cố định của trạm và cụm. Điện mặt trời, tải thiết yếu và thời tiết nằm ngoài phạm vi.
 
 ## Trạng thái tích hợp
 
 | Thành phần | Trạng thái hiện tại |
 |---|---|
-| Flutter | Đăng nhập, tải xe và trạm, đặt lịch, xem lịch, xác nhận và hủy lịch qua API. Các màn như bản đồ, lịch sử phiên sạc, quản lý cổng của HOST và dự báo của ADMIN vẫn có dữ liệu mô phỏng. |
+| Flutter | Đăng nhập, tải xe và trạm, đặt lịch, xem lịch, xác nhận và hủy lịch qua API. Màn dự báo của ADMIN đọc dự báo đã lưu, có nút huấn luyện lại, hiện MAE/RMSE và nhãn dữ liệu REAL/SIMULATED. Các màn như bản đồ, lịch sử phiên sạc và quản lý cổng của HOST vẫn có dữ liệu mô phỏng. |
 | Admin Benchmark | Màn ADMIN đọc `GET /api/v1/admin/benchmark`. Trong Compose, backend đọc [báo cáo benchmark](ai_engine/benchmark_real.json) được mount chỉ đọc. |
 | Backend FastAPI | JWT và phân quyền USER/HOST/ADMIN. CORS mặc định cho hai domain Firebase của dự án, localhost và 127.0.0.1. Dùng `CORS_ORIGINS` cho domain riêng và `CORS_ORIGIN_REGEX` cho mẫu origin bổ sung. `POST /api/v1/requests` trả HTTP 422 nếu khung sạc vượt cửa sổ tối ưu 24 giờ và HTTP 409 nếu trùng `idempotency_key`. |
-| AI Engine FastAPI | Backend gửi snapshot qua `/ai/optimize`. Solver dùng OR-Tools SCIP cho biến nguyên, GLOP cho bài toán đủ điều kiện tuyến tính và LLF khi cần fallback. [Ca kiểm chuẩn Trang 20](ai_engine/samples/page20_input.json) trả `MILP_MPC / OPTIMAL`, chi phí 5.500 đ, thiếu điện 0 kWh. |
+| AI Engine FastAPI | Backend gửi snapshot qua `/ai/optimize`, chạy trong pool tiến trình nạp sẵn OR-Tools. Đường mặc định: `LP_MPC` cố định cổng theo LLF rồi giải công suất (GLOP, hoặc SCIP khi cần khối sạc liền). Cụm trên 250 request dùng `MASTER_LP`: chia trần cụm thành ngân sách từng trạm, giải các trạm song song. LLF xét giá điện là nghiệm khởi đầu và đường dự phòng. Danh mục thuật toán: `MILP_MPC`, `LP_MPC`, `MASTER_LP`, `LLF`, `FCFS`, `EDF`, `EQUAL_SHARE`, `ASAP`. `solve_ms` là thời gian thực, `stage_ms` tách từng giai đoạn. Dự báo lượt check-in qua `/ai/forecast` và `/ai/forecast/train` (Hourly Mean, Random Forest, XGBoost; MAE/RMSE). [Ca kiểm chuẩn Trang 20](ai_engine/samples/page20_input.json) trả `MILP_MPC / OPTIMAL`, chi phí 5.500 đ, thiếu điện 0 kWh. |
 | PostgreSQL/PostGIS | [Schema 19 bảng](database/schema_19_tables.sql). Backend lưu yêu cầu, lần tối ưu và lịch theo slot 15 phút, rồi trả lịch cho Flutter. |
 
 Khi worker tối ưu hết hạn, AI Engine dừng worker nếu còn chạy và thử LLF trong tiến trình phục vụ API. Nếu lịch qua kiểm tra, API trả `FALLBACK` kèm `TIME_BUDGET_EXHAUSTED`. Trường hợp này chỉ trả `ERROR` nếu LLF thất bại hoặc lịch không qua kiểm tra. [Hành vi của AI Engine](ai_engine/README.md#gọi-api-bằng-curl-bash)
@@ -122,6 +122,8 @@ docker compose run --rm --no-deps catalog-seed python scripts/import_catalog.py 
 
 ## Benchmark thực đo
 
+> **Lưu ý (10/12/2026).** Các bảng trong mục này và mục WEFE đo **phiên bản trước EV-N04/EV-N05** (20/11/2026). Phiên bản đó chưa có LLF xét giá, chưa có `LP_MPC` cố định cổng và `MASTER_LP`, và cụm trên 250 request phải rơi về LLF. Benchmark chính thức mới (EV-N07) **đang chờ dữ liệu cổng mới**: catalog hiện chỉ có 97 cổng cho 15 trạm `ACTIVE` (niêm yết 298) và mọi trạm bị giả định mở 24 giờ. Nhóm đang thu thập lại dữ liệu cổng và giờ mở cửa. Số đo chẩn đoán của EV-N04/EV-N05 trên catalog hiện tại nằm trong [README AI Engine](ai_engine/README.md#llf-xét-giá-điện-ev-n04).
+
 [Báo cáo benchmark](ai_engine/benchmark_real.json) ghi kết quả bản sạc liền mạch với seed 42, dùng CSV tại commit `14cec6f`. Script gọi `POST /ai/benchmark` theo từng cụm với giá cố định 2.000 đ/kWh và TOU EVN hạ áp **1.620 / 2.700 / 4.212 đ/kWh** trước VAT. Đây là các kịch bản mô phỏng nhu cầu sạc. Bảng gộp hai cụm, tính đỉnh từ tổng tải theo slot và cộng `solve_ms` của hai lượt đo. Gián đoạn là số lần một yêu cầu bật lại sau khi đã ngừng sạc.
 
 | Request | Giá | Thuật toán thực chạy | Đúng hạn | Thiếu (kWh) | Chi phí (đ) | Đỉnh (kW) | Vượt trần | Gián đoạn | solve_ms |
@@ -137,7 +139,7 @@ docker compose run --rm --no-deps catalog-seed python scripts/import_catalog.py 
 | 10.000 | TOU EVN | LLF | 1,59% | 222.733,0836 | 62.528.486,17 | 850,0000 | 0 | 0 | 1.867,07 |
 
 - **100 request.** Cả hai cụm dùng `MILP_MPC / FEASIBLE`. MILP, LLF và ASAP có cùng chi phí TOU, tỷ lệ đúng hạn và điện thiếu ở độ chính xác hiển thị. Đỉnh MILP thấp hơn LLF **3,0176 kW** và thấp hơn ASAP **92,5612 kW**.
-- **500 request.** Cụm 1 có 294 request, vượt ngưỡng 250 nên dùng LLF (`THRESHOLD_EXCEEDED`). Cụm 2 có 206 request và trả `MILP_MPC / FEASIBLE`. Phương án gộp có chi phí TOU cao hơn ASAP **16,29%**, đồng thời giảm điện thiếu **2.228,6702 kWh** và tránh **53** lần vượt trần.
+- **500 request.** Ở phiên bản được đo, cụm 1 có 294 request, vượt ngưỡng 250 nên dùng LLF (`THRESHOLD_EXCEEDED`); từ EV-N05 trường hợp này chạy `MASTER_LP`. Cụm 2 có 206 request và trả `MILP_MPC / FEASIBLE`. Phương án gộp có chi phí TOU cao hơn ASAP **16,29%**, đồng thời giảm điện thiếu **2.228,6702 kWh** và tránh **53** lần vượt trần.
 - **Thông lượng.** Mốc 1.000 và 10.000 chỉ đo nhóm thuật toán nhanh. Mốc 10.000 mang nhãn `LLF_THROUGHPUT_ONLY`. Đầu vào cần 245.363,5609 kWh trên khả năng cấp 20.400 kWh trong 24 giờ.
 
 Chạy lệnh dưới đây từ thư mục gốc để tái đo với cùng dữ liệu. Thời gian giải và nghiệm khả thi khi hết ngân sách có thể thay đổi theo máy.
@@ -165,15 +167,14 @@ Chi phí và đỉnh lấy từ [benchmark_real.json](ai_engine/benchmark_real.j
 
 ## Kiểm thử tự động
 
-Kết quả chạy ngày 20/11/2026 trên Windows với mã nguồn bản demo local.
+Kết quả chạy ngày 10/12/2026 trên Windows, Python 3.12, sau khi merge EV-N05.
 
 | Thành phần | Lệnh tại thư mục gốc | Kết quả |
 |---|---|---:|
-| AI Engine | `python -m pytest ai_engine/tests -q` | 208 đạt |
-| Backend | `python -m pytest backend/tests -q` | 58 đạt |
-| Flutter | `flutter test` | 59 đạt |
+| AI Engine + Backend | `python -m pytest ai_engine/tests backend/tests -q` | 355 đạt |
+| Flutter | `flutter test` | 89 đạt |
 
-Cài dependency theo [requirements AI Engine](ai_engine/requirements.txt) và [requirements backend](backend/requirements.txt) trong hai môi trường Python riêng, cùng với `pytest`. Với Flutter, chạy `flutter pub get` trước khi kiểm tra. `dart format --output=none --set-exit-if-changed lib test` kiểm tra 39 file, không đổi file. `flutter analyze` báo `No issues found!`.
+Có thể chạy chung một môi trường: cài [requirements-dev AI Engine](ai_engine/requirements-dev.txt), `psycopg2-binary` và `openpyxl`, không cài chung `backend/requirements.txt` vì xung đột pandas. Trên Windows nên đặt `PYTHONUTF8=1`. Với Flutter, chạy `flutter pub get` trước khi kiểm tra. `dart format --output=none --set-exit-if-changed lib test` kiểm tra 39 file, không đổi file. `flutter analyze` báo `No issues found!`.
 
 ## Giới hạn đã biết và nguồn dữ liệu
 
@@ -182,7 +183,9 @@ Cài dependency theo [requirements AI Engine](ai_engine/requirements.txt) và [r
 - Cửa sổ tối ưu dài **24 giờ**, gồm 96 slot 15 phút tính từ mốc 15 phút ngay trước hoặc bằng thời điểm lập snapshot. Toàn bộ khung sạc phải nằm trong cửa sổ này. Lịch vượt mốc kết thúc nhận HTTP 422 trước bước ghi yêu cầu.
 - Cụm demo **1–4** dùng giả định hạ áp `UP_TO_1KV`. Giá trước VAT từ 01/11/2026 là **1.620 / 2.700 / 4.212 đ/kWh** theo thứ tự thấp điểm, bình thường và cao điểm. Theo giờ Việt Nam, thấp điểm là 00:00–06:00 mỗi ngày. `MON_SAT` (thứ Hai đến thứ Bảy) có cao điểm từ 17:30 đến 22:30, các giờ còn lại là bình thường. `SUNDAY` (Chủ nhật) dùng giá bình thường từ 06:00 đến 24:00. Backend dùng `WEEKDAY` hoặc `WEEKEND` khi thiếu biểu giá EVN có hiệu lực cho ngày cần tính. Cấp điện áp và hợp đồng tại điểm đo cần được xác minh trước khi áp dụng ngoài demo. [Biểu giá đã nạp](data/tariff_window_cleaned.csv) · [Khung giờ của EVN](https://evn.com.vn/d/vi-VN/news/Ap-dung-bieu-gia-ban-le-dien-rieng-cho-sac-xe-dien-60-3557-510231)
 - AI Engine mặc định dùng `HOURLY_MEAN` cho cụm có dưới 336 giờ quan sát (14 ngày) hoặc chưa có mô hình đã huấn luyện phù hợp.
-- Một số màn USER, HOST và ADMIN vẫn hiển thị dữ liệu mô phỏng. Các KPI benchmark lấy từ báo cáo JSON của AI Engine.
+- [Bảng cổng](data/port_cleaned.csv) chỉ có **97 cổng cho 15 trạm `ACTIVE`** vì script nhập catalog giới hạn 6 cổng DC + 1 cổng AC mỗi trạm; cả 107 trạm đang bị giả định mở 24 giờ. Dữ liệu cổng và giờ mở cửa đang được thu thập lại. Benchmark chính thức sẽ đo lại sau bước này.
+- Dự báo đếm **lượt check-in thực tế** (mỗi request một lần theo giờ phiên sạc đầu tiên, giờ trống điền 0). Chưa có MAE/RMSE trên lượt check-in thật; số đo hiện có là trên dữ liệu mô phỏng và mang nhãn SIMULATED.
+- Một số màn USER và HOST vẫn hiển thị dữ liệu mô phỏng. Các KPI benchmark lấy từ báo cáo JSON của AI Engine.
 
 ## Ảnh chụp màn hình
 
