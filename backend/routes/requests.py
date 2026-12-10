@@ -24,6 +24,7 @@ try:
         AIUpstreamError,
         optimization_horizon,
         pick_request_result,
+        snapshot_soc_pct,
         trigger_cluster_reoptimize,
     )
 except ModuleNotFoundError:  # Support `python backend/main.py` as well as package imports.
@@ -40,6 +41,7 @@ except ModuleNotFoundError:  # Support `python backend/main.py` as well as packa
         AIUpstreamError,
         optimization_horizon,
         pick_request_result,
+        snapshot_soc_pct,
         trigger_cluster_reoptimize,
     )
 
@@ -417,7 +419,7 @@ def get_request_schedule(
             cursor.execute(
                 """
                 SELECT cr.request_id, cr.status, cr.energy_needed_kwh, cr.shortfall_kwh,
-                       cr.soc_now, cr.soc_target, cr.battery_kwh_snapshot,
+                       cr.soc_now, cr.soc_target, cr.battery_kwh_snapshot, cr.eta,
                        sc.port_id, sc.slot_start, sc.power_kw, sc.version,
                        solver.solver_status, solver.algorithm, solver.solve_ms,
                        solver.explanation, solver.expected_soc, solver.estimated_cost_vnd
@@ -483,7 +485,7 @@ def get_request_schedule(
                     expected_soc = soc_target
                 elif battery_kwh > 0:
                     delivered = max(0.0, energy_needed - shortfall)
-                    expected_soc = min(100.0, soc_now + (delivered / battery_kwh) * 100.0)
+                    expected_soc = snapshot_soc_pct(soc_now, delivered, battery_kwh, first.get("eta"))
 
             estimated_cost_vnd = total_slot_cost
             if estimated_cost_vnd == 0.0 and first.get("estimated_cost_vnd") is not None:

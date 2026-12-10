@@ -199,23 +199,57 @@ class Port(APIModel):
         return self
 
 
+class OpenInterval(APIModel):
+    """Một khoảng mở cửa tuyệt đối [start_time, end_time)."""
+
+    start_time: LocalDatetime = Field(description="Thời điểm mở cửa ISO-8601 +07:00.")
+    end_time: LocalDatetime = Field(description="Thời điểm đóng cửa, không bao gồm mốc này; +07:00.")
+
+    @model_validator(mode="after")
+    def validate_interval(self) -> OpenInterval:
+        """Khoảng mở cửa phải có độ dài dương."""
+        if self.end_time <= self.start_time:
+            raise ValueError("end_time của open_intervals phải > start_time")
+        return self
+
+
 class Station(APIModel):
-    """Trạm sạc với một khoảng mở cửa tuyệt đối trong snapshot."""
+    """Trạm sạc với một hoặc nhiều khoảng mở cửa tuyệt đối trong snapshot.
+
+    Gửi cặp open_time/close_time (một khoảng) hoặc open_intervals (giờ mở cửa
+    lặp theo ngày trong horizon, ví dụ 06:00-22:00 hôm nay và 06:00-22:00 ngày mai).
+    """
 
     station_id: Identifier = Field(description="Mã trạm duy nhất trong cụm.")
     station_power_kw: NonNegativeFloat = Field(description="Giới hạn tổng công suất trạm, kW.")
-    open_time: LocalDatetime = Field(description="Thời điểm mở cửa ISO-8601 +07:00.")
-    close_time: LocalDatetime = Field(description="Thời điểm đóng cửa, không bao gồm mốc này; +07:00.")
+    open_time: LocalDatetime | None = Field(default=None, description="Thời điểm mở cửa ISO-8601 +07:00; dùng cùng close_time khi trạm chỉ có một khoảng mở.")
+    close_time: LocalDatetime | None = Field(default=None, description="Thời điểm đóng cửa, không bao gồm mốc này; +07:00.")
+    open_intervals: list[OpenInterval] | None = Field(default=None, description="Các khoảng mở cửa không chồng lấn trong horizon; danh sách rỗng nghĩa là trạm đóng cửa suốt horizon.")
     ports: list[Port] = Field(description="Danh sách cổng thuộc trạm.")
 
     @model_validator(mode="after")
     def validate_station(self) -> Station:
         """Kiểm tra giờ mở cửa và mã cổng nội bộ."""
-        if self.close_time <= self.open_time:
-            raise ValueError("close_time phải > open_time")
+        if self.open_intervals is None:
+            if self.open_time is None or self.close_time is None:
+                raise ValueError("Cần open_time và close_time, hoặc open_intervals")
+            if self.close_time <= self.open_time:
+                raise ValueError("close_time phải > open_time")
+        else:
+            if self.open_time is not None or self.close_time is not None:
+                raise ValueError("Không gửi đồng thời open_time/close_time và open_intervals")
+            spans = sorted((i.start_time, i.end_time) for i in self.open_intervals)
+            if any(right[0] < left[1] for left, right in zip(spans, spans[1:])):
+                raise ValueError("open_intervals không được chồng lấn")
         if len({port.port_id for port in self.ports}) != len(self.ports):
             raise ValueError("port_id không được trùng")
         return self
+
+    def intervals(self) -> list[tuple[datetime, datetime]]:
+        """Các khoảng mở cửa đã sắp xếp, gộp cả hai cách khai báo."""
+        if self.open_intervals is None:
+            return [(self.open_time, self.close_time)]
+        return sorted((i.start_time, i.end_time) for i in self.open_intervals)
 
 
 DailyClock = Annotated[str, Field(pattern=r"^(?:(?:[01][0-9]|2[0-3]):[0-5][0-9]|24:00)$")]
@@ -249,7 +283,8 @@ class ChargingRequestIn(APIModel):
     station_id: Identifier = Field(description="Mã trạm xe đăng ký sạc.")
     connector_type: ConnectorInput = Field(description="Chuẩn đầu nối xe yêu cầu.")
     battery_capacity_kwh: PositiveFloat | None = Field(default=None, description="Dung lượng pin sử dụng được, kWh.")
-    current_soc_pct: float | None = Field(default=None, ge=0, le=100, description="SOC tại thời điểm snapshot, phần trăm.")
+    current_soc_pct: float | None = Field(default=None, ge=0, le=100, description="SOC tại thời điểm snapshot, phần trăm (đã gồm điện nạp trước snapshot).")
+    eta: float | None = Field(default=None, gt=0, le=1, allow_inf_nan=False, description="Hiệu suất sạc: kWh vào pin = kWh lưới × eta. Thiếu thì coi là 1.")
     previous_port_id: Identifier | None = Field(default=None, description="Cổng trước khi Backend chuyển phiên sang cổng hiện tại.")
     vehicle_max_kw: PositiveFloat = Field(description="Công suất sạc tối đa xe nhận được, kW.")
     arrival_time: LocalDatetime = Field(description="Thời điểm xe đến, ISO-8601 +07:00.")

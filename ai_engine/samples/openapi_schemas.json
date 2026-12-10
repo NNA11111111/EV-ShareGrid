@@ -61,8 +61,23 @@
                 }
               ],
               "default": null,
-              "description": "SOC tại thời điểm snapshot, phần trăm.",
+              "description": "SOC tại thời điểm snapshot, phần trăm (đã gồm điện nạp trước snapshot).",
               "title": "Current Soc Pct"
+            },
+            "eta": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "maximum": 1,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Hiệu suất sạc: kWh vào pin = kWh lưới × eta. Thiếu thì coi là 1.",
+              "title": "Eta"
             },
             "previous_port_id": {
               "anyOf": [
@@ -171,6 +186,30 @@
           ],
           "title": "ControlType",
           "type": "string"
+        },
+        "OpenInterval": {
+          "additionalProperties": false,
+          "description": "Một khoảng mở cửa tuyệt đối [start_time, end_time).",
+          "properties": {
+            "start_time": {
+              "description": "Thời điểm mở cửa ISO-8601 +07:00.",
+              "format": "date-time",
+              "title": "Start Time",
+              "type": "string"
+            },
+            "end_time": {
+              "description": "Thời điểm đóng cửa, không bao gồm mốc này; +07:00.",
+              "format": "date-time",
+              "title": "End Time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "start_time",
+            "end_time"
+          ],
+          "title": "OpenInterval",
+          "type": "object"
         },
         "Port": {
           "additionalProperties": false,
@@ -301,7 +340,7 @@
         },
         "Station": {
           "additionalProperties": false,
-          "description": "Trạm sạc với một khoảng mở cửa tuyệt đối trong snapshot.",
+          "description": "Trạm sạc với một hoặc nhiều khoảng mở cửa tuyệt đối trong snapshot.\n\nGửi cặp open_time/close_time (một khoảng) hoặc open_intervals (giờ mở cửa\nlặp theo ngày trong horizon, ví dụ 06:00-22:00 hôm nay và 06:00-22:00 ngày mai).",
           "properties": {
             "station_id": {
               "anyOf": [
@@ -322,16 +361,48 @@
               "type": "number"
             },
             "open_time": {
-              "description": "Thời điểm mở cửa ISO-8601 +07:00.",
-              "format": "date-time",
-              "title": "Open Time",
-              "type": "string"
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Thời điểm mở cửa ISO-8601 +07:00; dùng cùng close_time khi trạm chỉ có một khoảng mở.",
+              "title": "Open Time"
             },
             "close_time": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
               "description": "Thời điểm đóng cửa, không bao gồm mốc này; +07:00.",
-              "format": "date-time",
-              "title": "Close Time",
-              "type": "string"
+              "title": "Close Time"
+            },
+            "open_intervals": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/$defs/OpenInterval"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Các khoảng mở cửa không chồng lấn trong horizon; danh sách rỗng nghĩa là trạm đóng cửa suốt horizon.",
+              "title": "Open Intervals"
             },
             "ports": {
               "description": "Danh sách cổng thuộc trạm.",
@@ -345,8 +416,6 @@
           "required": [
             "station_id",
             "station_power_kw",
-            "open_time",
-            "close_time",
             "ports"
           ],
           "title": "Station",
@@ -876,8 +945,23 @@
                 }
               ],
               "default": null,
-              "description": "SOC tại thời điểm snapshot, phần trăm.",
+              "description": "SOC tại thời điểm snapshot, phần trăm (đã gồm điện nạp trước snapshot).",
               "title": "Current Soc Pct"
+            },
+            "eta": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "maximum": 1,
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Hiệu suất sạc: kWh vào pin = kWh lưới × eta. Thiếu thì coi là 1.",
+              "title": "Eta"
             },
             "previous_port_id": {
               "anyOf": [
@@ -986,6 +1070,30 @@
           ],
           "title": "ControlType",
           "type": "string"
+        },
+        "OpenInterval": {
+          "additionalProperties": false,
+          "description": "Một khoảng mở cửa tuyệt đối [start_time, end_time).",
+          "properties": {
+            "start_time": {
+              "description": "Thời điểm mở cửa ISO-8601 +07:00.",
+              "format": "date-time",
+              "title": "Start Time",
+              "type": "string"
+            },
+            "end_time": {
+              "description": "Thời điểm đóng cửa, không bao gồm mốc này; +07:00.",
+              "format": "date-time",
+              "title": "End Time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "start_time",
+            "end_time"
+          ],
+          "title": "OpenInterval",
+          "type": "object"
         },
         "OptimizeRequest": {
           "additionalProperties": false,
@@ -1226,7 +1334,7 @@
         },
         "Station": {
           "additionalProperties": false,
-          "description": "Trạm sạc với một khoảng mở cửa tuyệt đối trong snapshot.",
+          "description": "Trạm sạc với một hoặc nhiều khoảng mở cửa tuyệt đối trong snapshot.\n\nGửi cặp open_time/close_time (một khoảng) hoặc open_intervals (giờ mở cửa\nlặp theo ngày trong horizon, ví dụ 06:00-22:00 hôm nay và 06:00-22:00 ngày mai).",
           "properties": {
             "station_id": {
               "anyOf": [
@@ -1247,16 +1355,48 @@
               "type": "number"
             },
             "open_time": {
-              "description": "Thời điểm mở cửa ISO-8601 +07:00.",
-              "format": "date-time",
-              "title": "Open Time",
-              "type": "string"
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Thời điểm mở cửa ISO-8601 +07:00; dùng cùng close_time khi trạm chỉ có một khoảng mở.",
+              "title": "Open Time"
             },
             "close_time": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
               "description": "Thời điểm đóng cửa, không bao gồm mốc này; +07:00.",
-              "format": "date-time",
-              "title": "Close Time",
-              "type": "string"
+              "title": "Close Time"
+            },
+            "open_intervals": {
+              "anyOf": [
+                {
+                  "items": {
+                    "$ref": "#/$defs/OpenInterval"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Các khoảng mở cửa không chồng lấn trong horizon; danh sách rỗng nghĩa là trạm đóng cửa suốt horizon.",
+              "title": "Open Intervals"
             },
             "ports": {
               "description": "Danh sách cổng thuộc trạm.",
@@ -1270,8 +1410,6 @@
           "required": [
             "station_id",
             "station_power_kw",
-            "open_time",
-            "close_time",
             "ports"
           ],
           "title": "Station",

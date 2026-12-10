@@ -15,7 +15,7 @@ Trong dòng có nhiều trường, thứ tự các cột tương ứng từ trá
 | horizon_slots, time_budget_ms | Cấu hình BE, đơn vị slot và ms; lưu trong input_json. |
 | stations[] | charging_station theo cluster_id; BE lọc trạm ACTIVE. |
 | stations[].station_id, station_power_kw | charging_station.station_id, charging_station.station_power_kw |
-| stations[].open_time, close_time | charging_station.open_time, close_time là TIME. BE ghép ngày theo grid_cluster.timezone; đóng sau nửa đêm dùng ngày kế. Với is_24h, gửi khoảng bao phủ cả horizon. |
+| stations[].open_time, close_time hoặc open_intervals | charging_station.open_time, close_time là TIME, lặp hằng ngày. BE (`_station_intervals`) sinh khoảng mở cho từng ngày trong horizon theo grid_cluster.timezone, đóng sau nửa đêm dùng ngày kế, gộp khoảng chạm nhau. Một khoảng → gửi open_time/close_time; nhiều khoảng (ví dụ 06:00-22:00 qua hai ngày) hoặc không có khoảng nào → gửi open_intervals. Với is_24h, gửi một khoảng bao phủ cả horizon. |
 | stations[].ports[] | port theo port.station_id |
 | ports[].port_id, connector_type | port.port_id, port.connector_type |
 | ports[].control_type | port.control_type: SMART_CONTINUOUS → CONTINUOUS; ON_OFF_SWITCH giữ nguyên. |
@@ -26,7 +26,7 @@ Trong dòng có nhiều trường, thứ tự các cột tương ứng từ trá
 | requests[].connector_type | DDL chưa chụp đầu nối trên request. Join charging_request.vehicle_id → vehicle.model_id → vehicle_model.connector_type. |
 | requests[].vehicle_max_kw, battery_capacity_kwh | charging_request.max_kw_snapshot, charging_request.battery_kwh_snapshot. Dung lượng pin là trường API tùy chọn. |
 | requests[].arrival_time, departure_time | charging_request.arrival_time, charging_request.departure_time; thời điểm rời không thuộc cửa sổ sạc. |
-| requests[].current_soc_pct | SOC tại snapshot, tùy chọn. Có thể dùng charging_request.soc_now lúc bắt đầu phiên. Sau khi sạc cần SOC cập nhật; nếu không có số đo/ước tính tin cậy thì bỏ trường. |
+| requests[].current_soc_pct, eta | SOC tại snapshot = soc_now + energy_delivered_kwh × eta / battery_kwh_snapshot × 100 (tối đa 100), BE tính bằng `snapshot_soc_pct`. eta lấy từ charging_request.eta (mặc định 0,90). |
 | requests[].energy_needed_kwh | charging_request.energy_needed_kwh là cột GENERATED: ((soc_target − soc_now)/100 × battery_kwh_snapshot) / eta. Đây là nhu cầu **toàn phiên**. |
 | requests[].energy_delivered_kwh | charging_session.energy_kwh của cùng request tại snapshot; chưa có phiên thì 0. Engine tự tính remaining = max(0, needed − delivered). |
 | requests[].priority_weight, status | charging_request.priority_weight, charging_request.status |
@@ -50,6 +50,6 @@ BE tạo optimization_run.run_id rồi dùng khóa này cho toàn bộ run_reque
 | request_results[].estimated_cost_vnd, explanation | run_request.estimated_cost_vnd, run_request.explanation; lưu nguyên văn tiếng Việt. |
 | schedules[].request_id, port_id, slot_start, power_kw | schedule.request_id, port_id, slot_start, power_kw. Chỉ lưu dòng công suất dương. BE cấp run_id, version và is_active. |
 
-**Nhãn SOC trên FE.** Response chỉ có expected_soc. Nếu request gửi đủ current_soc_pct và battery_capacity_kwh, engine tính min(100, current_soc_pct + 100 × allocated_kwh / battery_capacity_kwh), giả định hiệu suất nạp thêm 100%. Nếu thiếu một trong hai, hiển thị **“Đáp ứng nhu cầu (%)”**: min(100, 100 × (energy_delivered_kwh + allocated_kwh) / energy_needed_kwh); nhu cầu bằng 0 thì trả 100%. Giữ snapshot input để FE/BE biết công thức nào đã dùng.
+**Nhãn SOC trên FE.** Response chỉ có expected_soc. Nếu request gửi đủ current_soc_pct và battery_capacity_kwh, engine tính min(100, current_soc_pct + 100 × allocated_kwh × eta / battery_capacity_kwh) (thiếu eta thì coi là 1), nên xe được cấp đủ nhu cầu hiển thị đúng soc_target. Nếu thiếu một trong hai, hiển thị **“Đáp ứng nhu cầu (%)”**: min(100, 100 × (energy_delivered_kwh + allocated_kwh) / energy_needed_kwh); nhu cầu bằng 0 thì trả 100%. Giữ snapshot input để FE/BE biết công thức nào đã dùng.
 
 energy_needed_kwh phải được tính ở MỘT chỗ duy nhất và truyền nguyên giá trị sang AI, không làm tròn giữa chừng (nếu buộc phải làm tròn thì >= 4 chữ số thập phân và Backend dùng đúng giá trị đó cho cả lưu DB lẫn gửi AI).

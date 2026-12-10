@@ -220,3 +220,77 @@ def test_pick_request_result_matches_numeric_and_string_ids():
     assert pick_request_result(body, 31) == {"request_id": "31", "shortfall_kwh": 1.25}
     with pytest.raises(LookupError, match="request_id=32"):
         pick_request_result(body, 32)
+
+
+# EV-N01: giờ mở cửa lặp theo ngày và SOC tại snapshot.
+from backend.ai_contract import _station_intervals, snapshot_soc_pct  # noqa: E402
+
+
+def _station(open_time, close_time, is_24h=False):
+    return {"station_id": 10, "open_time": open_time, "close_time": close_time, "is_24h": is_24h}
+
+
+def test_station_intervals_repeat_daily_inside_horizon():
+    start = datetime(2026, 11, 18, 8, 0, tzinfo=TZ)
+    end = start + timedelta(hours=24)
+    assert _station_intervals(_station(time(6), time(22)), start, end) == [
+        (start, datetime(2026, 11, 18, 22, 0, tzinfo=TZ)),
+        (datetime(2026, 11, 19, 6, 0, tzinfo=TZ), end),
+    ]
+
+
+def test_station_intervals_handle_overnight_and_24h():
+    start = datetime(2026, 11, 18, 20, 0, tzinfo=TZ)
+    end = start + timedelta(hours=24)
+    assert _station_intervals(_station(time(18), time(2)), start, end) == [
+        (start, datetime(2026, 11, 19, 2, 0, tzinfo=TZ)),
+        (datetime(2026, 11, 19, 18, 0, tzinfo=TZ), end),
+    ]
+    assert _station_intervals(_station(time(0), time(0), True), start, end) == [(start, end)]
+    # open == close nhưng không gắn cờ 24h: các ngày liền nhau được gộp thành một khoảng.
+    assert _station_intervals(_station(time(0), time(0)), start, end) == [(start, end)]
+
+
+def test_snapshot_sends_open_intervals_for_non_24h_station(monkeypatch):
+    cursor = SnapshotCursor()
+    original = cursor.execute
+
+    def execute(query, params=()):
+        original(query, params)
+        if "FROM charging_station" in " ".join(query.split()):
+            cursor.many = [{**cursor.many[0], "open_time": time(6), "close_time": time(22), "is_24h": False}]
+
+    cursor.execute = execute
+    snapshot = build_cluster_snapshot(cursor, 7, 42, snapshot_time=datetime(2026, 11, 18, 17, 7, tzinfo=TZ))
+    station = snapshot["stations"][0]
+    assert station["open_time"] is None and station["close_time"] is None
+    assert station["open_intervals"] == [
+        {"start_time": "2026-11-18T17:00:00+07:00", "end_time": "2026-11-18T22:00:00+07:00"},
+        {"start_time": "2026-11-19T06:00:00+07:00", "end_time": "2026-11-19T17:00:00+07:00"},
+    ]
+
+
+def test_snapshot_soc_pct_uses_eta_and_caps_at_100():
+    # 20% + 10 kWh lưới × 0,9 / 60 kWh = 35%.
+    assert snapshot_soc_pct(Decimal("20"), Decimal("10"), Decimal("60"), Decimal("0.9")) == pytest.approx(35)
+    assert snapshot_soc_pct(90, 100, 60, 0.9) == 100
+    assert snapshot_soc_pct(20, 0, 60, None) == 20
+    assert snapshot_soc_pct(None, 10, 60, 0.9) is None
+    assert snapshot_soc_pct(20, 10, 0, 0.9) is None
+
+
+def test_snapshot_sends_current_soc_and_eta():
+    cursor = SnapshotCursor()
+    original = cursor.execute
+
+    def execute(query, params=()):
+        original(query, params)
+        if "FROM charging_request cr" in " ".join(query.split()):
+            cursor.many = [{**cursor.many[0], "soc_now": Decimal("20"), "eta": Decimal("0.900")}]
+
+    cursor.execute = execute
+    snapshot = build_cluster_snapshot(cursor, 7, 42, snapshot_time=datetime(2026, 11, 18, 17, 7, tzinfo=TZ))
+    request = snapshot["requests"][0]
+    # 20% + 2,5 kWh × 0,9 / 60 kWh = 23,75%.
+    assert request["current_soc_pct"] == pytest.approx(23.75)
+    assert request["eta"] == pytest.approx(0.9)
