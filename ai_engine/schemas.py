@@ -105,6 +105,7 @@ class Algorithm(str, Enum):
 
     MILP_MPC = "MILP_MPC"
     LP_MPC = "LP_MPC"
+    MASTER_LP = "MASTER_LP"
     LLF = "LLF"
     FCFS = "FCFS"
     EDF = "EDF"

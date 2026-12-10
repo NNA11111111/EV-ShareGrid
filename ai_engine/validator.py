@@ -123,8 +123,8 @@ def validate_solution(problem: NormProblem, solution: Solution) -> ValidationRep
         if t < problem.first_mutable_slot and not is_zero(solution.power.get((rid, pid, t), 0) - kw, EPS_KW):
             add("FROZEN_SLOT", "Nghiệm bỏ hoặc sửa công suất đã khóa.", rid, pid, t)
     for t, total in grid.items():
-        if not is_leq(total, problem.grid_limit_kw, EPS_KW):
-            add("GRID_CAP", f"Cụm dùng {total:g} kW, vượt trần {problem.grid_limit_kw:g} kW.", t=t)
+        if not is_leq(total, problem.grid_cap(t), EPS_KW):
+            add("GRID_CAP", f"Cụm dùng {total:g} kW, vượt trần {problem.grid_cap(t):g} kW.", t=t)
     for (sid, t), total in stations.items():
         if not is_leq(total, problem.stations[sid].station_power_kw, EPS_KW):
             add("STATION_CAP", f"Trạm {sid} dùng {total:g} kW, vượt trần trạm.", t=t)

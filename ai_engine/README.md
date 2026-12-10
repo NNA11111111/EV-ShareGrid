@@ -67,9 +67,39 @@ Số đo ngày 10/12/2026 trên laptop Intel Core i5-13420H, 16 GB RAM, Windows 
 
 Gộp thời gian theo MPC là tham số cấu hình: `MPC_BLOCK_MINUTES` (15 = không gộp, 30 hoặc 60) và `MPC_FINE_HOURS` (số giờ đầu giữ slot 15 phút, mặc định 2). Trong vùng gộp, mọi slot 15 phút của một khối dùng chung biến bật và công suất; lịch trả về vẫn theo slot 15 phút. Nếu lưới gộp không đạt được mức thiếu điện của nghiệm LLF, solver trả LLF với `SEED_NOT_IMPROVED`. Trên kịch bản 100 request, chỉ cấu hình 60 phút/2 giờ có lúc ra nghiệm MILP (cụm 1 thiếu điện 0,797 → 0 kWh), các cấu hình 15, 30 phút và 60 phút với 0/1/4 giờ đều có cụm hết giờ trong presolve. Kết quả chưa ổn định nên **mặc định vẫn là 15 phút (tắt gộp)**; sẽ đo lại sau khi tách bài toán ở EV-N05. `/health` trả hai tham số này.
 
-Ngân sách mặc định là `DEFAULT_TIME_BUDGET_MS=10000` cho snapshot dưới 300 request. Từ 300 request, mặc định là `LARGE_SCENARIO_TIME_BUDGET_MS=2000`, đồng thời đây là giới hạn trên cho ngân sách người gọi gửi vào. Khi số request cần giải sau chuẩn hóa vượt `DECOMPOSE_THRESHOLD=250`, optimizer chuyển sang LLF trên toàn cụm với `THRESHOLD_EXCEEDED`. Cách này giữ ràng buộc trần chung của cụm và kết quả vẫn qua Validator.
+### Gán cổng cố định và Master LP (EV-N05)
 
-Benchmark nhận một trong hai nguồn dữ liệu: snapshot inline hoặc scenario_id tương ứng với `ai_engine/data/scenarios/<id>.json`. Ví dụ demo đã có sẵn. Các lượt chạy tuần tự trên cùng snapshot và cùng seed. Bảng `summary` có KPI trung bình, số lần vượt trần lớn nhất, thời gian trung bình và độ lệch chuẩn tổng thể. `kpi.interruptions` đếm số lần bật lại sau khi ngừng sạc, bằng 0 ở lịch hợp lệ. Trường này có thể là `null` khi thiếu phép đo. `actual_algorithms` cho biết nếu MILP đã rơi về LLF. ASAP được phép vượt giới hạn trạm và cụm để đo tác dụng của điều phối. Danh mục `Algorithm` chỉ gồm thuật toán chạy được thật (`MILP_MPC`, `LP_MPC`, `LLF`, `FCFS`, `EDF`, `EQUAL_SHARE`, `ASAP`), khớp với `GET /health`; tên lạ bị từ chối bằng HTTP 422. NSGA-II và CP-SAT nằm ngoài phạm vi prototype.
+- **`LP_MPC`** (nghĩa mới):
+  1. Gán cổng: mỗi xe giữ đúng cổng mà LLF chọn. Xe chưa có cổng nhận cổng ứng viên bận ít nhất trong cửa sổ của xe.
+  2. Giải công suất với cổng đã cố định. Dùng GLOP khi không cần biến nhị phân; vẫn là MILP (SCIP) khi có cổng ON_OFF hoặc cần giữ khối sạc liền.
+
+  Mô hình nhỏ hơn MILP đầy đủ khoảng số cổng ứng viên lần. Đây là đường mặc định của `/ai/optimize` cho cụm dưới ngưỡng.
+- **`MASTER_LP`**:
+  1. Gán cổng như trên.
+  2. Master LP (GLOP) giải bài toán liên tục trên toàn cụm, bỏ khối liền và độc quyền cổng, để biết trạm nào cần thêm công suất ở slot nào.
+  3. Ngân sách trạm = tải của trạm trong nghiệm LLF + phần trần cụm còn dư chia theo nhu cầu đó. Luôn có Σ ngân sách ≤ trần cụm và ngân sách ≤ trần trạm.
+  4. Các trạm giải song song bằng `MASTER_LP_THREADS` luồng (mặc định tối đa 4; SCIP nhả GIL khi giải, đo 2 lời giải: tuần tự 4,80 s → 2 luồng 2,70 s). Trạm có tối đa `STATION_MILP_LIMIT=80` request giải bằng MILP cổng cố định, một tầng duy nhất M·thiếu điện có trọng số + chi phí (M = 1000 × giá cao nhất + 1), khởi đầu từ phần LLF của trạm. Trạm lớn hơn giữ LLF.
+  5. Cân bằng lại theo giá nghẽn: phần trần cụm còn trống được cấp thêm cho các trạm còn thiếu điện theo tỷ lệ điện thiếu, rồi giải lại các trạm đó.
+  6. Validator kiểm tra nghiệm ghép; nghiệm lỗi hoặc không tốt hơn LLF thì trả LLF với `SOLVER_ERROR` hoặc `SEED_NOT_IMPROVED`.
+
+  `stage_ms` có `llf_seed`, `master_lp`, `stations`, `rebalance`, `total`.
+- **Ổn định số học**: SCIP chấp nhận vi phạm ràng buộc cỡ 1e-6 tương đối, còn Validator chỉ cho 1e-6 tuyệt đối. Sau khi trích nghiệm, các vi phạm trần nhỏ hơn 1e-3 kW được sửa bằng cách **giảm** công suất (không bao giờ nới trần), và điện thiếu được tính lại từ chính các dòng công suất. MILP chừa 10% ngân sách vì SCIP trên Windows có thể dừng trễ vài trăm ms sau khi bị ngắt.
+
+Số đo ngày 10/12/2026, cùng máy và dữ liệu với bảng EV-N04 (CSV `0a8d419`, TOU). **Dữ liệu này là catalog hiện tại: 97 cổng cho 15 trạm ACTIVE, giả định mở 24h. Cần đo lại sau khi có dữ liệu cổng mới**. "Thiếu" là kWh điện thiếu; thời gian là `solve_ms` toàn lượt, 1 lượt chạy.
+
+| Kịch bản | LLF | MILP_MPC (đầy đủ) | LP_MPC | MASTER_LP |
+|---|---|---|---|---|
+| 100, cụm 1 (59 xe) | thiếu 0,797; 3.959.222 đ | hết giờ → LLF | **thiếu 0**; 3.960.857 đ; 4,4 s | **thiếu 0**; 3.960.857 đ; 0,33 s |
+| 100, cụm 2 (41 xe) | thiếu 16,775; 2.413.418 đ | không cải thiện; 10,2 s | **thiếu 0**; 2.458.710 đ; 3,1 s | **thiếu 0**; 2.458.710 đ; 0,47 s |
+| 500, cụm 1 (294 xe) | thiếu 1.066,565; 23.111.391 đ | → MASTER_LP | → MASTER_LP | **thiếu 998,148**; 23.233.033 đ; 7,5 s |
+| 500, cụm 2 (206 xe) | thiếu 1.482,468; 15.260.439 đ | thiếu như LLF, 15.282.148 đ; 11,2 s | | không tốt hơn → LLF; 7,2 s |
+| 1.000, hai cụm (ngân sách 2 s) | | | | không kịp cải thiện → LLF; 2,1–2,2 s |
+
+Chi phí tăng nhẹ khi thiếu điện giảm vì giao thêm điện. Ở 100 request, MASTER_LP cho cùng kết quả với LP_MPC nhưng nhanh hơn khoảng 7–13 lần. Ở 500 cụm 2, một lần đo trước trong ngày cho thiếu điện 1.238,7 kWh, nên kết quả còn dao động theo thời gian giải và tải máy. Bảng chỉ là đo chẩn đoán; benchmark chính thức (EV-N07) chờ dữ liệu cổng mới.
+
+Ngân sách mặc định là `DEFAULT_TIME_BUDGET_MS=10000` cho snapshot dưới 300 request. Từ 300 request, mặc định là `LARGE_SCENARIO_TIME_BUDGET_MS=2000`, đồng thời đây là giới hạn trên cho ngân sách người gọi gửi vào. Khi số request cần giải sau chuẩn hóa vượt `DECOMPOSE_THRESHOLD=250`, `MILP_MPC`, `LP_MPC` và đường mặc định của API chuyển sang `MASTER_LP` (tách theo trạm, xem bên dưới) thay vì đổ cả cụm về LLF như trước EV-N05. Giá trị `THRESHOLD_EXCEEDED` vẫn giữ trong enum để tương thích nhưng không còn được sinh ra.
+
+Benchmark nhận một trong hai nguồn dữ liệu: snapshot inline hoặc scenario_id tương ứng với `ai_engine/data/scenarios/<id>.json`. Ví dụ demo đã có sẵn. Các lượt chạy tuần tự trên cùng snapshot và cùng seed. Bảng `summary` có KPI trung bình, số lần vượt trần lớn nhất, thời gian trung bình và độ lệch chuẩn tổng thể. `kpi.interruptions` đếm số lần bật lại sau khi ngừng sạc, bằng 0 ở lịch hợp lệ. Trường này có thể là `null` khi thiếu phép đo. `actual_algorithms` cho biết nếu MILP đã rơi về LLF. ASAP được phép vượt giới hạn trạm và cụm để đo tác dụng của điều phối. Danh mục `Algorithm` chỉ gồm thuật toán chạy được thật (`MILP_MPC`, `LP_MPC`, `MASTER_LP`, `LLF`, `FCFS`, `EDF`, `EQUAL_SHARE`, `ASAP`), khớp với `GET /health`; tên lạ bị từ chối bằng HTTP 422. NSGA-II và CP-SAT nằm ngoài phạm vi prototype.
 
 ### Số đo trên dữ liệu scenario đã commit
 
@@ -171,7 +201,7 @@ python -m ai_engine.schemas
 | schemas.py | Hợp đồng Pydantic, enum, JSON Schema cho Backend |
 | normalizer.py | Chuyển timestamp, giá và cửa sổ sạc thành dữ liệu theo slot |
 | baselines.py | Năm thuật toán đối chứng (LLF có bước dời khối theo giá) và tính KPI |
-| optimizer_milp.py | Bộ giải SCIP/GLOP, warm start LLF và mục tiêu nhiều lượt |
+| optimizer_milp.py | Bộ giải SCIP/GLOP, warm start LLF, mục tiêu nhiều lượt, gán cổng cố định và Master LP |
 | validator.py | Kiểm tra độc lập ràng buộc và điều hành fallback |
 | explainer.py | Tính kết quả từng xe, diễn giải theo slot thực tế |
 | forecast.py | Huấn luyện, chọn model, lưu artifact và dự báo theo giờ |
@@ -208,7 +238,7 @@ curl -fsS -H "Content-Type: application/json" --data-binary @samples/page20_inpu
 docker compose -f docker-compose.ai.yml down
 ```
 
-Compose gắn thư mục `./models` vào container. Trên Linux, cấp quyền ghi thư mục này cho UID 10001 để lưu mô hình. Có thể đặt `WORKERS` (1), `LOG_LEVEL` (info), `DEFAULT_TIME_BUDGET_MS` (10000), `LARGE_SCENARIO_TIME_BUDGET_MS` (2000), `DECOMPOSE_THRESHOLD` (250), `MPC_BLOCK_MINUTES` (15) và `MPC_FINE_HOURS` (2) trước khi khởi động. `/health` trả các giá trị này cùng ngưỡng request nhỏ 300. Để kiểm thử ngoài Docker, cài `python -m pip install -r ai_engine/requirements-dev.txt` từ thư mục cha.
+Compose gắn thư mục `./models` vào container. Trên Linux, cấp quyền ghi thư mục này cho UID 10001 để lưu mô hình. Có thể đặt `WORKERS` (1), `LOG_LEVEL` (info), `DEFAULT_TIME_BUDGET_MS` (10000), `LARGE_SCENARIO_TIME_BUDGET_MS` (2000), `DECOMPOSE_THRESHOLD` (250), `MPC_BLOCK_MINUTES` (15), `MPC_FINE_HOURS` (2), `MASTER_LP_THREADS` (tối đa 4) và `STATION_MILP_LIMIT` (80) trước khi khởi động. `/health` trả các giá trị này cùng ngưỡng request nhỏ 300. Để kiểm thử ngoài Docker, cài `python -m pip install -r ai_engine/requirements-dev.txt` từ thư mục cha.
 
 ## Chạy trên Windows
 
