@@ -834,10 +834,19 @@
           "description": "Lý do fallback hoặc lỗi; NONE nếu có nghiệm từ thuật toán yêu cầu."
         },
         "solve_ms": {
-          "description": "Thời gian xử lý thực tế, mili giây.",
+          "description": "Tổng thời gian thực AI Engine xử lý lượt gọi này, mili giây (gồm cả thời gian chờ worker và LLF dự phòng; không gồm mạng giữa Backend và AI).",
           "minimum": 0,
           "title": "Solve Ms",
           "type": "number"
+        },
+        "stage_ms": {
+          "additionalProperties": {
+            "minimum": 0,
+            "type": "number"
+          },
+          "description": "Thời gian từng giai đoạn, mili giây: normalize, solve, build; llf_seed, model_build, milp_<tầng> bên trong MILP; worker, worker_timeout, fallback_llf ở tầng API.",
+          "title": "Stage Ms",
+          "type": "object"
         },
         "kpi": {
           "$ref": "#/$defs/KPI",
@@ -1747,10 +1756,19 @@
               "description": "Lý do fallback hoặc lỗi; NONE nếu có nghiệm từ thuật toán yêu cầu."
             },
             "solve_ms": {
-              "description": "Thời gian xử lý thực tế, mili giây.",
+              "description": "Tổng thời gian thực AI Engine xử lý lượt gọi này, mili giây (gồm cả thời gian chờ worker và LLF dự phòng; không gồm mạng giữa Backend và AI).",
               "minimum": 0,
               "title": "Solve Ms",
               "type": "number"
+            },
+            "stage_ms": {
+              "additionalProperties": {
+                "minimum": 0,
+                "type": "number"
+              },
+              "description": "Thời gian từng giai đoạn, mili giây: normalize, solve, build; llf_seed, model_build, milp_<tầng> bên trong MILP; worker, worker_timeout, fallback_llf ở tầng API.",
+              "title": "Stage Ms",
+              "type": "object"
             },
             "kpi": {
               "$ref": "#/$defs/KPI",

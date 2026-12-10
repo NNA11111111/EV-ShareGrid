@@ -42,13 +42,24 @@ def _solve_stage(model, stage_ms: int, lp: bool) -> int:
 
 
 def _optimize(p: NormProblem, prefer_lp: bool) -> Solution:
+    """Chạy mô hình và gắn thời gian từng giai đoạn (stage_ms) vào nghiệm trả về."""
+    timings: dict[str, float] = {}
+    sol = _optimize_timed(p, prefer_lp, timings)
+    sol.stage_ms = {**sol.stage_ms, **timings}
+    return sol
+
+
+def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float]) -> Solution:
     """Tối ưu lần lượt thiếu điện, công bằng theo nhóm, giá và độ ổn định."""
     from ortools.linear_solver import pywraplp
 
-    end = perf_counter()+p.time_budget_ms/1000
+    begin = perf_counter()
+    end = begin+p.time_budget_ms/1000
     old = p.previous_schedule
     fixed = {k:v for k,v in old.items() if k[2]<p.first_mutable_slot and not is_zero(v, EPS_KW)}
     seed = solve_llf(replace(p,time_budget_ms=p.time_budget_ms//5))
+    seed = replace(seed, stage_ms={})
+    timings["llf_seed"] = (perf_counter()-begin)*1000
     seed.status = SolverStatus.FALLBACK
     if not validate_solution(p,seed).ok:
         raise ValueError("Lịch khóa không khả thi")
@@ -173,6 +184,8 @@ def _optimize(p: NormProblem, prefer_lp: bool) -> Solution:
         m.SetHint(*zip(*hints))
     objectives=[m.Sum([p.requests[r].priority_weight*g for r,g in gaps.items()]),
                 *[-floors[w] for w in sorted(floors,reverse=True)],m.Sum(costs),peak+m.Sum(penalties)]
+    names=["shortfall",*[f"fairness_w{w:g}" for w in sorted(floors,reverse=True)],"cost","peak_stability"]
+    timings["model_build"] = (perf_counter()-begin)*1000 - timings["llf_seed"]
     def weighted_shortfall(solution: Solution) -> float:
         return sum(p.requests[r].priority_weight * solution.shortfall[r] for r in gaps)
 
@@ -191,7 +204,9 @@ def _optimize(p: NormProblem, prefer_lp: bool) -> Solution:
             return _stop(best, FallbackReason.TIME_BUDGET_EXHAUSTED)
         m.Minimize(obj)
         stage_ms = max(1, ms // (len(objectives) - i))
+        stage_start = perf_counter()
         status = _solve_stage(m, stage_ms, lp)
+        timings[f"milp_{names[i]}"] = (perf_counter()-stage_start)*1000
         all_optimal &= status == m.OPTIMAL
         if status == m.NOT_SOLVED:
             LOG.info("Tầng %d hết thời gian trước khi có nghiệm", i)
@@ -268,8 +283,11 @@ def _large_problem_llf(problem: NormProblem) -> Solution:
         "Có %d request, vượt DECOMPOSE_THRESHOLD=%d; chuyển sang LLF để giữ trần cụm",
         len(problem.requests), DECOMPOSE_THRESHOLD,
     )
-    return replace(solve_llf(problem), status=SolverStatus.FALLBACK, algorithm=Algorithm.LLF,
-                   fallback_reason=FallbackReason.THRESHOLD_EXCEEDED)
+    start = perf_counter()
+    sol = solve_llf(problem)
+    return replace(sol, status=SolverStatus.FALLBACK, algorithm=Algorithm.LLF,
+                   fallback_reason=FallbackReason.THRESHOLD_EXCEEDED,
+                   stage_ms={"llf": (perf_counter()-start)*1000})
 
 
 def solve(problem: NormProblem) -> Solution:
@@ -297,5 +315,7 @@ def solve(problem: NormProblem) -> Solution:
         left = max(0,int(p.time_budget_ms-1000*(perf_counter()-start)))
         reason = (FallbackReason.TIME_BUDGET_EXHAUSTED if isinstance(exc, TimeoutError)
                   else FallbackReason.SOLVER_ERROR)
-        return replace(solve_llf(replace(p,time_budget_ms=left)), status=SolverStatus.FALLBACK,
-                       fallback_reason=reason)
+        mark = perf_counter()
+        sol = solve_llf(replace(p,time_budget_ms=left))
+        return replace(sol, status=SolverStatus.FALLBACK, fallback_reason=reason,
+                       stage_ms={"main_solver": (mark-start)*1000, "fallback_llf": (perf_counter()-mark)*1000})
