@@ -36,13 +36,44 @@ Solver dùng SCIP khi tính liền mạch cần biến nhị phân. GLOP vẫn d
 
 MPC giữ slot đóng băng đã nhận trong `previous_schedule`; điện năng còn lại phải bao gồm toàn bộ điện của slot đó. Khi `CHARGING` có dòng công suất dương ở slot trước horizon cùng cổng đã khóa, lịch nối từ slot lập được đầu tiên. Nếu snapshot nằm giữa slot và chưa có dòng slot đang chạy, solver bắt đầu từ slot có thể sửa kế tiếp. Chỉ có trạng thái `CHARGING` và cổng khóa thì chưa đủ dữ liệu để kết luận slot trước đang cấp điện. Solver giữ cổng khóa cho xe đang sạc kể cả khi cổng được báo bảo trì, khi đó có thể trả thiếu điện.
 
+### LLF xét giá điện (EV-N04)
+
+LLF chạy hai bước, vẫn giữ mỗi xe một khối sạc liền và quy ước giữ cổng từ lúc khối bắt đầu đến giờ rời:
+
+1. **LLF theo thời gian**: duyệt từng slot; xe đang sạc trước, rồi `priority_weight` giảm dần → slack → deadline → giờ đến → `request_id` (trước đây LLF bỏ qua priority).
+2. **Dời khối theo giá** (`stage_ms.llf_price_shift`): lần lượt theo cùng thứ tự, mỗi xe chưa sạc được nhấc khối của mình ra rồi chọn giờ bắt đầu rẻ nhất trong phần công suất trạm/cụm/cổng còn trống. Ứng viên giờ bắt đầu gồm đầu cửa sổ, giờ bắt đầu muộn nhất, các mốc đổi giá, mốc đổi giá trừ độ dài khối, và slot đầu tiên còn công suất phía sau mỗi ứng viên. Xe chỉ đổi khối khi khối mới nạp nhiều điện hơn, hoặc nạp bằng mà rẻ hơn. Vì vậy LLF mới **không bao giờ thiếu điện hơn** bước 1 và chỉ lùi giờ khi vẫn kịp giờ rời. Tối đa 3 lượt quét, dừng ở 80% ngân sách thời gian.
+
+Xếp thẳng từng xe vào giờ rẻ nhất mà không qua bước 1 có thể làm tăng thiếu điện: xe xếp trước chiếm giờ rẻ mà xe đến muộn chỉ có đúng khung đó. Thiết kế hai bước tránh được trường hợp này (có test ngẫu nhiên 8 seed trong `tests/test_price_aware_llf.py`).
+
+Số đo ngày 10/12/2026 trên laptop Intel Core i5-13420H, 16 GB RAM, Windows 11, Python 3.12. Dữ liệu CSV ở `0a8d419`, biểu giá TOU từ `data/tariff_window_cleaned.csv`, mỗi cụm một snapshot, `solve_ms` là trung vị 3 lượt của riêng bước giải. "LLF cũ" là code `develop` tại `0a8d419`. Kịch bản qua đêm là dữ liệu tổng hợp: catalog cụm 1 thật, 50 xe về 17:00–21:00, rời 05:30–08:00 hôm sau, 8–40 kWh, seed 42.
+
+| Kịch bản | Chi phí LLF cũ (đ) | Chi phí LLF mới (đ) | Giảm | Thiếu cũ → mới (kWh) | Vượt trần | Gián đoạn | Giải cũ → mới (ms) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qua đêm 50 xe, cụm 1 | 5.024.196 | 2.018.407 | 59,83% | 88,660 → 88,660 | 0 | 0 | 4 → 17 |
+| 100 request, cụm 1 | 5.108.003 | 3.959.222 | 22,49% | 0,797 → 0,797 | 0 | 0 | 6 → 9 |
+| 100 request, cụm 2 | 3.168.430 | 2.413.418 | 23,83% | 16,775 → 16,775 | 0 | 0 | 4 → 7 |
+| 500 request, cụm 1 | 26.041.176 | 23.111.391 | 11,25% | 1.066,565 → 1.066,565 | 0 | 0 | 43 → 52 |
+| 500 request, cụm 2 | 16.264.880 | 15.260.439 | 6,18% | 1.482,862 → 1.482,468 | 0 | 0 | 24 → 28 |
+| 1.000 request, cụm 1 | 20.778.413 | 18.932.907 | 8,88% | 2.767,397 → 2.767,069 | 0 | 0 | 90 → 129 |
+| 1.000 request, cụm 2 | 13.347.325 | 12.230.250 | 8,37% | 2.420,328 → 2.420,150 | 0 | 0 | 46 → 85 |
+| 10.000 request, cụm 1 | 37.034.232 | 37.034.811 | 0,00% | 130.981,135 → 130.980,778 | 0 | 0 | 761 → 1.222 |
+| 10.000 request, cụm 2 | 25.494.254 | 25.494.254 | 0,00% | 91.751,948 → 91.751,948 | 0 | 0 | 500 → 847 |
+
+Ở mốc 10.000 cụm đã quá tải (trần cụm bị dùng hết gần như mọi slot) nên không còn chỗ để dời khối; chi phí giữ nguyên, thiếu điện giảm nhẹ vì bước 2 xếp thêm vài xe vào phần công suất còn sót.
+
+### Chẩn đoán MILP và gộp thời gian (EV-N04)
+
+Đo bằng `stage_ms` trên kịch bản 100 request (TOU, ngân sách 10 s): tầng `milp_cost` **có chạy** (khoảng 2,1–2,3 s mỗi cụm) nhưng SCIP không tìm được nghiệm rẻ hơn nghiệm khởi đầu trong phần thời gian của tầng. Mô hình có biến nhị phân cho từng cặp xe–cổng–slot (cụm 1: 59 xe, 61 cổng, cửa sổ trung vị 32 slot) và mỗi tầng presolve lại từ đầu. Với nghiệm khởi đầu LLF mới, SCIP thường hết giờ ngay trong presolve. Trên Windows, OR-Tools báo trường hợp này là `ABNORMAL` nên trước đây bị ghi `SOLVER_ERROR`; nay được phân loại đúng là hết ngân sách (`TIME_BUDGET_EXHAUSTED`) và trả nghiệm LLF.
+
+Gộp thời gian theo MPC là tham số cấu hình: `MPC_BLOCK_MINUTES` (15 = không gộp, 30 hoặc 60) và `MPC_FINE_HOURS` (số giờ đầu giữ slot 15 phút, mặc định 2). Trong vùng gộp, mọi slot 15 phút của một khối dùng chung biến bật và công suất; lịch trả về vẫn theo slot 15 phút. Nếu lưới gộp không đạt được mức thiếu điện của nghiệm LLF, solver trả LLF với `SEED_NOT_IMPROVED`. Trên kịch bản 100 request, chỉ cấu hình 60 phút/2 giờ có lúc ra nghiệm MILP (cụm 1 thiếu điện 0,797 → 0 kWh), các cấu hình 15, 30 phút và 60 phút với 0/1/4 giờ đều có cụm hết giờ trong presolve. Kết quả chưa ổn định nên **mặc định vẫn là 15 phút (tắt gộp)**; sẽ đo lại sau khi tách bài toán ở EV-N05. `/health` trả hai tham số này.
+
 Ngân sách mặc định là `DEFAULT_TIME_BUDGET_MS=10000` cho snapshot dưới 300 request. Từ 300 request, mặc định là `LARGE_SCENARIO_TIME_BUDGET_MS=2000`, đồng thời đây là giới hạn trên cho ngân sách người gọi gửi vào. Khi số request cần giải sau chuẩn hóa vượt `DECOMPOSE_THRESHOLD=250`, optimizer chuyển sang LLF trên toàn cụm với `THRESHOLD_EXCEEDED`. Cách này giữ ràng buộc trần chung của cụm và kết quả vẫn qua Validator.
 
 Benchmark nhận một trong hai nguồn dữ liệu: snapshot inline hoặc scenario_id tương ứng với `ai_engine/data/scenarios/<id>.json`. Ví dụ demo đã có sẵn. Các lượt chạy tuần tự trên cùng snapshot và cùng seed. Bảng `summary` có KPI trung bình, số lần vượt trần lớn nhất, thời gian trung bình và độ lệch chuẩn tổng thể. `kpi.interruptions` đếm số lần bật lại sau khi ngừng sạc, bằng 0 ở lịch hợp lệ. Trường này có thể là `null` khi thiếu phép đo. `actual_algorithms` cho biết nếu MILP đã rơi về LLF. ASAP được phép vượt giới hạn trạm và cụm để đo tác dụng của điều phối. Danh mục `Algorithm` chỉ gồm thuật toán chạy được thật (`MILP_MPC`, `LP_MPC`, `LLF`, `FCFS`, `EDF`, `EQUAL_SHARE`, `ASAP`), khớp với `GET /health`; tên lạ bị từ chối bằng HTTP 422. NSGA-II và CP-SAT nằm ngoài phạm vi prototype.
 
 ### Số đo trên dữ liệu scenario đã commit
 
-Kết quả ngày 20/11/2026 lấy từ [benchmark_real.json](benchmark_real.json), đo với seed 42 trên CSV tại `14cec6f`. JSON lưu SHA-256 của từng CSV. Chạy lại từ thư mục gốc:
+Các bảng dưới đây đo phiên bản trước EV-N04 (LLF chưa xét giá) và sẽ được đo lại ở EV-N07. Kết quả ngày 20/11/2026 lấy từ [benchmark_real.json](benchmark_real.json), đo với seed 42 trên CSV tại `14cec6f`. JSON lưu SHA-256 của từng CSV. Chạy lại từ thư mục gốc:
 
 ```sh
 python -m ai_engine.scripts.benchmark_real --dataset-ref 14cec6f
@@ -139,7 +170,7 @@ python -m ai_engine.schemas
 |---|---|
 | schemas.py | Hợp đồng Pydantic, enum, JSON Schema cho Backend |
 | normalizer.py | Chuyển timestamp, giá và cửa sổ sạc thành dữ liệu theo slot |
-| baselines.py | Năm thuật toán đối chứng và tính KPI |
+| baselines.py | Năm thuật toán đối chứng (LLF có bước dời khối theo giá) và tính KPI |
 | optimizer_milp.py | Bộ giải SCIP/GLOP, warm start LLF và mục tiêu nhiều lượt |
 | validator.py | Kiểm tra độc lập ràng buộc và điều hành fallback |
 | explainer.py | Tính kết quả từng xe, diễn giải theo slot thực tế |
@@ -177,7 +208,7 @@ curl -fsS -H "Content-Type: application/json" --data-binary @samples/page20_inpu
 docker compose -f docker-compose.ai.yml down
 ```
 
-Compose gắn thư mục `./models` vào container. Trên Linux, cấp quyền ghi thư mục này cho UID 10001 để lưu mô hình. Có thể đặt `WORKERS` (1), `LOG_LEVEL` (info), `DEFAULT_TIME_BUDGET_MS` (10000), `LARGE_SCENARIO_TIME_BUDGET_MS` (2000) và `DECOMPOSE_THRESHOLD` (250) trước khi khởi động. `/health` trả các giá trị này cùng ngưỡng request nhỏ 300. Để kiểm thử ngoài Docker, cài `python -m pip install -r ai_engine/requirements-dev.txt` từ thư mục cha.
+Compose gắn thư mục `./models` vào container. Trên Linux, cấp quyền ghi thư mục này cho UID 10001 để lưu mô hình. Có thể đặt `WORKERS` (1), `LOG_LEVEL` (info), `DEFAULT_TIME_BUDGET_MS` (10000), `LARGE_SCENARIO_TIME_BUDGET_MS` (2000), `DECOMPOSE_THRESHOLD` (250), `MPC_BLOCK_MINUTES` (15) và `MPC_FINE_HOURS` (2) trước khi khởi động. `/health` trả các giá trị này cùng ngưỡng request nhỏ 300. Để kiểm thử ngoài Docker, cài `python -m pip install -r ai_engine/requirements-dev.txt` từ thư mục cha.
 
 ## Chạy trên Windows
 

@@ -18,6 +18,7 @@ from .schemas import (BenchmarkRequest, BenchmarkResponse, BenchmarkRun, Benchma
                       ForecastTrainResponse, KPI, OptimizeRequest,
                       OptimizeResponse, SolverStatus)
 from .optimizer_milp import BENCHMARK_SEED
+from . import settings
 from .settings import (
     WORKERS,
     SOLVER_PROCESSES,
@@ -203,4 +204,6 @@ def health() -> dict[str, Any]:
                 default_time_budget_ms=DEFAULT_TIME_BUDGET_MS,
                 large_scenario_time_budget_ms=LARGE_SCENARIO_TIME_BUDGET_MS,
                 small_scenario_request_limit=SMALL_SCENARIO_REQUEST_LIMIT,
-                decompose_threshold=DECOMPOSE_THRESHOLD)
+                decompose_threshold=DECOMPOSE_THRESHOLD,
+                mpc_block_minutes=settings.MPC_BLOCK_MINUTES,
+                mpc_fine_hours=settings.MPC_FINE_HOURS)
