@@ -188,6 +188,7 @@ class ApiClient extends ChangeNotifier {
     required double socNow,
     required double socTarget,
     required String idempotencyKey,
+    bool hourlyRounding = false,
   }) async {
     final token = _accessToken;
     final result = await postJson(
@@ -201,6 +202,7 @@ class ApiClient extends ChangeNotifier {
         'soc_now': socNow,
         'soc_target': socTarget,
         'idempotency_key': idempotencyKey,
+        'hourly_rounding': hourlyRounding,
       },
     );
     if (token != null && token == _accessToken) {
@@ -522,6 +524,7 @@ Future<Map<String, dynamic>> submitBooking({
   required double socNow,
   required double socTarget,
   required String idempotencyKey,
+  bool hourlyRounding = false,
 }) => apiClient.submitBooking(
   userId: userId,
   vehicleId: vehicleId,
@@ -531,4 +534,5 @@ Future<Map<String, dynamic>> submitBooking({
   socNow: socNow,
   socTarget: socTarget,
   idempotencyKey: idempotencyKey,
+  hourlyRounding: hourlyRounding,
 );

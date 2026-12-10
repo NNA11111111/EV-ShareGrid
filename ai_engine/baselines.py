@@ -9,8 +9,9 @@ from math import ceil, fsum, inf
 from time import perf_counter
 from typing import Callable
 
-from .normalizer import NormProblem, NormRequest, Slots, Solution
-from .settings import EPS_KW, EPS_KWH, is_leq, minimum_active_power, snap
+from .normalizer import NormProblem, NormRequest, Slots, Solution, hour_slot
+from .settings import (EPS_KW, EPS_KWH, HOURLY_BLOCK_SLOTS, HOURLY_HOLD_SLOTS, is_leq,
+                       minimum_active_power, snap)
 from .schemas import Algorithm, ControlType, KPI, SolverStatus
 
 
@@ -36,8 +37,11 @@ def _fill(bounds: list[tuple[float, float]], budget: float) -> list[float]:
     return [min(hi, max(lo, level)) for lo, hi in bounds]
 
 
-def _allocate(p: NormProblem, algorithm: Algorithm) -> Solution:
-    """Giữ cổng đến hết khoảng đỗ, phân bổ điện theo chính sách đã chọn."""
+def _allocate(p: NormProblem, algorithm: Algorithm, reserve: frozenset[str] = frozenset()) -> Solution:
+    """Giữ cổng đến hết khoảng đỗ, phân bổ điện theo chính sách đã chọn.
+
+    reserve: xe có cam kết được giữ chỗ một cổng suốt cửa sổ trước khi xếp (chỉ LLF).
+    """
     end = perf_counter() + p.time_budget_ms / 1000
     sol = Solution({}, {}, SolverStatus.FEASIBLE, algorithm)
     last_on = dict(p.prior_on_slot)
@@ -74,6 +78,23 @@ def _allocate(p: NormProblem, algorithm: Algorithm) -> Solution:
             counts[group] += 1
             if r.locked_port_id:
                 locks[r.locked_port_id].append((begin, r.departure_slot, r.request_id))
+
+        if algorithm == Algorithm.LLF and reserve:
+            # Giữ chỗ cổng cho xe có cam kết kWh (EV-N06) như một khóa: xe đến sau không bị xe khác
+            # chiếm cổng tới giờ rời. Xếp theo giờ bắt đầu, mỗi xe một cổng còn trống suốt cửa sổ.
+            taken_until: dict[str, list[tuple[int, int]]] = {
+                port: [(begin, stop) for begin, stop, _ in intervals] for port, intervals in locks.items()}
+            promised = sorted((r for r in available if r.request_id in reserve and not r.locked_port_id),
+                              key=lambda r: (max(p.first_mutable_slot, r.active_slots.start),
+                                             r.departure_slot, r.request_id))
+            for r in promised:
+                check()
+                begin = max(p.first_mutable_slot, r.active_slots.start)
+                for port in sorted(r.candidate_ports, key=lambda j: (len(taken_until.get(j, ())), j)):
+                    if all(stop <= begin or start >= r.departure_slot for start, stop in taken_until.get(port, ())):
+                        taken_until.setdefault(port, []).append((begin, r.departure_slot))
+                        locks[port].append((begin, r.departure_slot, r.request_id))
+                        break
 
         # Chặn cả các khóa tương lai trước khi chọn cổng cho xe mới.
         lock_starts: dict[str, list[int]] = defaultdict(list)
@@ -126,12 +147,16 @@ def _allocate(p: NormProblem, algorithm: Algorithm) -> Solution:
                 check()
                 rid = r.request_id
                 if (t in r.active_slots and rid not in blocked and last_on.get(rid, t - 1) == t - 1
-                        and not is_leq(remaining[rid], 0)):
+                        and not is_leq(remaining[rid], 0)
+                        and (rid in last_on or not r.hourly_rounding or hour_slot(p, t))):
                     active.append(r)
             if algorithm == Algorithm.LLF:
-                # Xe đang sạc trước, rồi priority giảm dần → slack → deadline → giờ đến → mã.
-                # Trừ t*dt giống nhau cho mọi xe nên thứ tự slack được bảo toàn.
-                active.sort(key=lambda r: (r.request_id not in last_on, -priorities[r.request_id],
+                # Xe đang sạc trước, rồi xe còn thiếu so với kWh đã cam kết, rồi priority giảm dần
+                # → slack → deadline → giờ đến → mã. Trừ t*dt giống nhau cho mọi xe nên thứ tự
+                # slack được bảo toàn.
+                active.sort(key=lambda r: (r.request_id not in last_on,
+                            r.commit_kwh - (r.remaining_kwh - remaining[r.request_id]) <= EPS_KWH,
+                            -priorities[r.request_id],
                             deadlines[r.request_id] - remaining[r.request_id] / r.feasible_max_kw,
                             departures[r.request_id], arrivals[r.request_id], r.request_id))
             grid = inf if asap else p.grid_cap(t)
@@ -255,10 +280,10 @@ def _runs(slots: Slots, begin: int) -> list[tuple[int, int]]:
 
 
 def llf_order(p: NormProblem, r: NormRequest) -> tuple:
-    """Thứ tự chung của LLF: priority giảm dần → slack → deadline → giờ đến → request_id."""
+    """Thứ tự chung của LLF: xe có cam kết → priority giảm dần → slack → deadline → giờ đến → request_id."""
     hours = (r.departure_time - p.t0_time).total_seconds() / 3600
     slack = hours - r.remaining_kwh / r.feasible_max_kw if r.feasible_max_kw > 0 else inf
-    return (-r.priority_weight, slack, r.departure_time, r.arrival_time, r.request_id)
+    return (not r.commit_kwh, -r.priority_weight, slack, r.departure_time, r.arrival_time, r.request_id)
 
 
 def _shift_to_cheaper(p: NormProblem, sol: Solution, end: float) -> int:
@@ -391,6 +416,9 @@ def _shift_to_cheaper(p: NormProblem, sol: Solution, end: float) -> int:
                     picks.update(x for x in (c, c - need) if a <= x < b)
                 if old and a <= old[0][0] < b:
                     picks.add(old[0][0])
+                if r.hourly_rounding:
+                    # Làm tròn theo giờ: chỉ bắt đầu lúc :00, xét mọi đầu giờ trong đoạn.
+                    picks = {s for s in range(a, b) if hour_slot(p, s)}
                 ordered = sorted(picks)
                 # Ứng viên hết công suất: thêm slot đầu tiên phía sau còn đủ công suất sàn.
                 for i, s in enumerate(ordered):
@@ -398,7 +426,7 @@ def _shift_to_cheaper(p: NormProblem, sol: Solution, end: float) -> int:
                     t = s
                     while t < stop and min(local[t], grid_left[t]) + EPS_KW < floors[group]:
                         t += 1
-                    if s < t < stop:
+                    if s < t < stop and not r.hourly_rounding:
                         picks.add(t)
                 for s in sorted(picks):
                     if min(local[s], grid_left[s]) + EPS_KW < floors[group]:
@@ -433,14 +461,132 @@ def _shift_to_cheaper(p: NormProblem, sol: Solution, end: float) -> int:
     return moves
 
 
+def round_blocks(p: NormProblem, sol: Solution) -> int:
+    """Kéo dài khối của xe chọn "Làm tròn theo giờ" để xe giữ cổng tối đa 1 slot sau khi sạc xong.
+
+    Khối dài L slot được làm tròn lên bội số 1 giờ; nếu phần dư > HOURLY_HOLD_SLOTS thì thêm
+    slot ngay sau khối với công suất sàn, lấy đúng lượng điện đó từ các slot công suất cao nhất
+    (tổng kWh không đổi, không vượt trần trạm/cụm, cổng còn trống). Chỉ cổng liên tục làm được;
+    không làm được thì giữ nguyên và Validator ghi xe vào rounding_misses. Trả số xe đã kéo dài.
+    """
+    dt = p.dt
+    grid = [0.0] * p.T
+    station: dict[tuple[str, int], float] = defaultdict(float)
+    owner: dict[tuple[str, int], str] = {}
+    runs: dict[str, list[int]] = defaultdict(list)
+    for (rid, pid, t), kw in sol.power.items():
+        grid[t] += kw
+        station[p.ports[pid].station_id, t] += kw
+        owner[pid, t] = rid
+        runs[rid].append(t)
+    done = 0
+    for rid, slots in sorted(runs.items()):
+        r = p.requests.get(rid)
+        if r is None or not r.hourly_rounding or rid in p.prior_on_slot:
+            continue
+        slots.sort()
+        start, length = slots[0], len(slots)
+        pid = sol.assign[rid]
+        port = p.ports[pid]
+        if (start < p.first_mutable_slot or port.control_type == ControlType.ON_OFF_SWITCH
+                or not hour_slot(p, start)):
+            continue
+        floor = minimum_active_power(port.min_power_kw, port.max_power_kw)
+        extra = -length % HOURLY_BLOCK_SLOTS
+        if extra <= HOURLY_HOLD_SLOTS:
+            continue
+        for add in (extra - HOURLY_HOLD_SLOTS, extra):
+            new = list(range(start + length, start + length + add))
+            hold = start + length + add if add < extra else None
+            if not all(t < p.T and t < r.departure_slot and t in r.active_slots and (pid, t) not in owner
+                       and is_leq(grid[t] + floor, p.grid_cap(t), EPS_KW)
+                       and is_leq(station[r.station_id, t] + floor, p.stations[r.station_id].station_power_kw, EPS_KW)
+                       for t in new):
+                continue
+            if hold is not None and hold < p.T and (hold >= r.departure_slot or (pid, hold) in owner):
+                continue
+            need = add * floor
+            spare = sum(sol.power[rid, pid, t] - floor for t in slots)
+            if spare + EPS_KW < need:
+                continue
+            for t in sorted(slots, key=lambda x: -sol.power[rid, pid, x]):
+                take = min(need, sol.power[rid, pid, t] - floor)
+                if take > 0:
+                    sol.power[rid, pid, t] -= take
+                    grid[t] -= take
+                    station[r.station_id, t] -= take
+                    need -= take
+                if need <= 0:
+                    break
+            for t in new:
+                sol.power[rid, pid, t] = floor
+                grid[t] += floor
+                station[r.station_id, t] += floor
+                owner[pid, t] = rid
+            done += 1
+            break
+    return done
+
+
+def _commit_rank(p: NormProblem, sol: Solution) -> tuple[float, float]:
+    """(kWh thiếu so với cam kết, thiếu điện có trọng số) để so hai lịch LLF."""
+    energy: dict[str, float] = defaultdict(float)
+    for (rid, _, _), kw in sol.power.items():
+        energy[rid] += kw * p.dt
+    gap = fsum(max(0.0, r.commit_kwh - energy[rid]) for rid, r in p.requests.items() if r.commit_kwh)
+    return gap, fsum(r.priority_weight * sol.shortfall.get(rid, r.remaining_kwh) for rid, r in p.requests.items())
+
+
+# Số lượt LLF chạy lại để giữ chỗ cổng cho xe bị phá cam kết.
+COMMIT_REPAIR_ROUNDS = 2
+
+
 def _allocate_llf(p: NormProblem) -> Solution:
-    """LLF theo thời gian rồi dời từng khối sạc liền sang giờ rẻ hơn khi vẫn kịp giờ rời."""
+    """LLF theo thời gian rồi dời từng khối sạc liền sang giờ rẻ hơn khi vẫn kịp giờ rời.
+
+    Có cam kết kWh mà lượt thường phá cam kết của xe nào thì chạy lại, giữ chỗ cổng chỉ cho
+    những xe đó (giữ chỗ mọi xe có cam kết làm LLF thiếu điện nhiều hơn hẳn), rồi giữ lịch tốt
+    hơn theo (thiếu so với cam kết, thiếu điện có trọng số).
+    """
     start = perf_counter()
-    sol = _allocate(p, Algorithm.LLF)
+    end = start + PRICE_SHIFT_BUDGET_SHARE * p.time_budget_ms / 1000
+    rounding = any(r.hourly_rounding for r in p.requests.values())
+
+    timings: dict[str, float] = {}
+
+    def run(reserve: frozenset[str]) -> Solution:
+        mark = perf_counter()
+        sol = _allocate(p, Algorithm.LLF, reserve)
+        shifted = perf_counter()
+        if sol.status == SolverStatus.FEASIBLE:
+            _shift_to_cheaper(p, sol, end)
+        if rounding:
+            round_blocks(p, sol)
+        timings.setdefault("llf_greedy", (shifted - mark) * 1000)
+        timings.setdefault("llf_price_shift", (perf_counter() - shifted) * 1000)
+        return sol
+
+    sol = run(frozenset())
     mark = perf_counter()
-    if sol.status == SolverStatus.FEASIBLE:
-        _shift_to_cheaper(p, sol, start + PRICE_SHIFT_BUDGET_SHARE * p.time_budget_ms / 1000)
-    sol.stage_ms = {"llf_greedy": (mark - start) * 1000, "llf_price_shift": (perf_counter() - mark) * 1000}
+    reserve: frozenset[str] = frozenset()
+    best = _commit_rank(p, sol)
+    for _ in range(COMMIT_REPAIR_ROUNDS):
+        if best[0] <= 1e-3 or perf_counter() >= start + 0.5 * (end - start):
+            break
+        energy: dict[str, float] = defaultdict(float)
+        for (rid, _, _), kw in sol.power.items():
+            energy[rid] += kw * p.dt
+        broken = {rid for rid, r in p.requests.items() if r.commit_kwh and energy[rid] + 1e-3 < r.commit_kwh}
+        if broken <= reserve:
+            break
+        reserve |= broken
+        candidate = run(reserve)
+        rank = _commit_rank(p, candidate)
+        if rank[0] < best[0] - 1e-3 or (rank[0] <= best[0] + 1e-3 and rank[1] < best[1] - EPS_KWH):
+            sol, best = candidate, rank
+    if reserve:
+        timings["llf_commit_repair"] = (perf_counter() - mark) * 1000
+    sol.stage_ms = timings
     return sol
 
 
@@ -457,7 +603,8 @@ def _solve(problem: NormProblem, algorithm: Algorithm) -> Solution:
         if pid not in r.candidate_ports or (r.locked_port_id and r.locked_port_id != pid):
             raise ValueError("Dòng freeze không tương thích cổng của xe")
         reqs[rid] = replace(r, locked_port_id=pid, candidate_ports=(pid,),
-                            remaining_kwh=max(0, r.remaining_kwh-kw*problem.dt))
+                            remaining_kwh=max(0, r.remaining_kwh-kw*problem.dt),
+                            commit_kwh=max(0.0, r.commit_kwh-kw*problem.dt), hourly_rounding=False)
     sol = allocate(replace(problem,requests=reqs))
     for (rid,pid,t), kw in frozen.items():
         sol.assign[rid] = pid

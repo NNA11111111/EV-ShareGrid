@@ -98,6 +98,8 @@ docker compose exec -T postgres psql -U postgres -d ev_sharegrid -v ON_ERROR_STO
 
 Trong PowerShell, có thể dùng `Get-Content -Raw database/migrations/001_app_user_password_hash.sql | docker compose exec -T postgres psql -U postgres -d ev_sharegrid -v ON_ERROR_STOP=1` cho lệnh áp migration.
 
+Từ EV-N06, volume cũ cũng cần [migration 003](database/migrations/003_booking_guarantee.sql): thêm `committed_kwh`, `commit_until`, `hourly_rounding` vào `charging_request` và trigger xóa cam kết khi sửa giờ/SOC. Thiếu migration này thì đặt lịch và tối ưu cụm báo lỗi cột không tồn tại. Áp giống lệnh trên, thay tên file; chạy lại được nhiều lần.
+
 ### Cập nhật biểu giá trên volume PostgreSQL cũ
 
 Schema mới được nạp tự động khi tạo DB trống. Với volume đã có dữ liệu, chạy đoạn SQL sau trong DB `ev_sharegrid` trước khi seed lại.

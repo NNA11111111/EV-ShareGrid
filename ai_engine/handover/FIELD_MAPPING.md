@@ -31,6 +31,8 @@ Trong dòng có nhiều trường, thứ tự các cột tương ứng từ trá
 | requests[].energy_delivered_kwh | charging_session.energy_kwh của cùng request tại snapshot; chưa có phiên thì 0. Engine tự tính remaining = max(0, needed − delivered). |
 | requests[].priority_weight, status | charging_request.priority_weight, charging_request.status |
 | requests[].locked_port_id | charging_session.port_id của phiên ACTIVE; chưa khóa thì null. |
+| requests[].committed_kwh, commit_until | charging_request.committed_kwh / commit_until (EV-N06), chỉ gửi khi status CONFIRMED hoặc CHARGING, còn lại null. BE ghi khi người dùng xác nhận: committed = energy_needed − shortfall của lịch đang hiển thị, commit_until = departure_time. Trigger DB xóa cam kết khi sửa giờ/SOC. |
+| requests[].hourly_rounding | charging_request.hourly_rounding (tùy chọn "Làm tròn theo giờ", mặc định false). |
 | requests[].previous_port_id | Tùy chọn. Truy từ phiên bản lịch trước khi chuyển cổng. charging_request chưa có cột này. |
 | previous_schedule[].request_id, port_id, slot_start, power_kw | schedule.request_id, port_id, slot_start, power_kw của lịch đã công bố, cùng cụm, version phù hợp và is_active=true. Nếu gửi slot đang chạy, số điện đã nạp phải chốt nhất quán với việc engine tính đủ 0,25 giờ cho dòng freeze. |
 

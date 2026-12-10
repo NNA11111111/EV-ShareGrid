@@ -4,9 +4,9 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from itertools import groupby
 
-from .normalizer import STEP, NormProblem, NormRequest, Solution
+from .normalizer import STEP, NormProblem, NormRequest, Solution, hour_slot
 from .schemas import RequestResult
-from .settings import EPS_KW, is_leq, is_zero, snap
+from .settings import COMMIT_EPS_KWH, EPS_KW, HOURLY_BLOCK_SLOTS, HOURLY_HOLD_SLOTS, is_leq, is_zero, snap
 
 
 @dataclass(slots=True)
@@ -80,6 +80,35 @@ def _reason(p: NormProblem, r: NormRequest, use: _Usage, slots: list[int], pid: 
     return "lịch hiện tại chưa phân bổ đủ điện trong các slot khả dụng"
 
 
+def _fault(p: NormProblem, r: NormRequest) -> bool:
+    """Cổng khóa hỏng hoặc trạm có cổng cùng đầu nối đang bảo trì/ngừng."""
+    return r.port_lost or any(
+        p.ports[pid].status != "ACTIVE" and p.ports[pid].connector_type == r.connector_type
+        for pid in p.stations[r.station_id].port_ids)
+
+
+def _commitment_text(p: NormProblem, r: NormRequest, use: _Usage, slots: list[int],
+                     pid: str | None, allocated: float) -> tuple[str, bool]:
+    """Câu về cam kết kWh (EV-N06) và cờ đã giữ đủ hay chưa."""
+    if allocated + COMMIT_EPS_KWH >= r.commit_kwh:
+        return f" Giữ đủ {_number(r.commit_kwh)} kWh đã cam kết khi xác nhận lịch.", True
+    why = ("cổng hoặc trạm gặp sự cố" if _fault(p, r) else _reason(p, r, use, slots, pid))
+    return (f" Không giữ được cam kết {_number(r.commit_kwh)} kWh (thiếu "
+            f"{_number(r.commit_kwh - allocated)} kWh) vì {why}; đã báo khẩn cho người dùng.", False)
+
+
+def _rounding_text(p: NormProblem, r: NormRequest, ts: list[int]) -> str:
+    """Khối làm tròn theo giờ và giờ phải rời cổng."""
+    if ts[0] < p.first_mutable_slot or r.request_id in p.prior_on_slot:
+        return ""
+    idle = -len(ts) % HOURLY_BLOCK_SLOTS
+    if not hour_slot(p, ts[0]) or idle > HOURLY_HOLD_SLOTS:
+        return " Chưa làm tròn được theo giờ vì cổng hoặc công suất trạm/cụm không còn trống."
+    end = p.t0_time + (ts[-1] + 1 + idle) * STEP
+    return (f" Khối làm tròn theo giờ {p.t0_time + ts[0] * STEP:%H:%M}-{end:%H:%M},"
+            f" vui lòng rời cổng trước {end:%H:%M}.")
+
+
 def _result(p: NormProblem, sol: Solution, rid: str, use: _Usage) -> RequestResult:
     """Dựng kết quả một xe từ chỉ mục lịch và dữ liệu snapshot."""
     src = p.source_requests.get(rid)
@@ -87,6 +116,8 @@ def _result(p: NormProblem, sol: Solution, rid: str, use: _Usage) -> RequestResu
     rows = use.rows.get(rid, {})
     allocated = snap(sum(rows.values())*p.dt)
     cost = sum(kw*p.dt*p.price[t] for t, kw in rows.items())
+    committed: float | None = None
+    met: bool | None = None
     if rid in p.skipped_results:
         allocated, missing = p.skipped_results[rid]
         text = (f"Xe đã nạp {_number(delivered)} kWh và không cần sạc thêm."
@@ -118,6 +149,12 @@ def _result(p: NormProblem, sol: Solution, rid: str, use: _Usage) -> RequestResu
             text += f". Còn thiếu {_number(missing)} kWh; {_reason(p, r, use, slots, pid)}."
         else:
             text += f", đủ nhu cầu trước giờ rời {r.departure_time:%H:%M}."
+        if r.hourly_rounding and rows:
+            text += _rounding_text(p, r, sorted(rows))
+        if r.commit_kwh:
+            committed = snap(r.commit_kwh)
+            note, met = _commitment_text(p, r, use, slots, pid, allocated)
+            text += note
     if src and src.current_soc_pct is not None and src.battery_capacity_kwh is not None:
         eta = src.eta if src.eta is not None else 1.0
         soc = min(100.0, src.current_soc_pct + 100 * (allocated*eta/src.battery_capacity_kwh))
@@ -125,7 +162,8 @@ def _result(p: NormProblem, sol: Solution, rid: str, use: _Usage) -> RequestResu
         need = src.energy_needed_kwh if src else (p.requests[rid].remaining_kwh if rid in p.requests else 0)
         soc = min(100.0, 100*((allocated + delivered)/need)) if not is_zero(need) else 100.0
     return RequestResult(request_id=rid, allocated_kwh=allocated, shortfall_kwh=missing,
-                         expected_soc=soc, estimated_cost_vnd=cost, explanation=text)
+                         expected_soc=soc, estimated_cost_vnd=cost, explanation=text,
+                         committed_kwh=committed, commitment_met=met)
 
 
 def build_explanation(problem: NormProblem, solution: Solution, request_id: str) -> str:

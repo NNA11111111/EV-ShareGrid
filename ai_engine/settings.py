@@ -5,6 +5,13 @@ import os
 EPS_KWH = EPS_KW = 1e-6
 # Chênh đủ xa dung sai cho biến bật của các cổng khai báo sàn bằng 0.
 ZERO_MINIMUM_ON_KW = 0.001
+# Dung sai khi kiểm số kWh đã cam kết (1 Wh): polish() có thể bớt ~2,5e-4 kWh mỗi slot
+# để sửa dung sai trần của SCIP, không được coi là phá cam kết.
+COMMIT_EPS_KWH = 1e-3
+# "Làm tròn theo giờ": khối dài bội số 4 slot (1 giờ), sạc xong xe giữ cổng tối đa
+# HOURLY_HOLD_SLOTS slot (1 slot = 15 phút, trong giới hạn 15–20 phút người dùng chốt).
+HOURLY_BLOCK_SLOTS = 4
+HOURLY_HOLD_SLOTS = 1
 
 
 def is_zero(value: float, eps: float = EPS_KWH) -> bool:
@@ -42,6 +49,8 @@ DECOMPOSE_THRESHOLD = positive("DECOMPOSE_THRESHOLD", 250)
 # của một trạm để giải bằng MILP cổng cố định; trạm lớn hơn dùng LLF trong ngân sách được cấp.
 MASTER_LP_THREADS = positive("MASTER_LP_THREADS", min(4, os.cpu_count() or 1))
 STATION_MILP_LIMIT = positive("STATION_MILP_LIMIT", 80)
+# Ngân sách LLF của POST /ai/feasibility (Backend gọi đồng bộ khi đặt lịch, timeout ngắn).
+FEASIBILITY_TIME_BUDGET_MS = positive("FEASIBILITY_TIME_BUDGET_MS", 1500)
 # Gộp thời gian theo MPC trong MILP: giữ slot 15 phút trong MPC_FINE_HOURS giờ đầu,
 # phần sau gộp thành khối MPC_BLOCK_MINUTES phút (15 = không gộp). Lịch trả về vẫn theo slot 15 phút.
 MPC_BLOCK_MINUTES = int(os.getenv("MPC_BLOCK_MINUTES", "15"))

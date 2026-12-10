@@ -95,6 +95,7 @@ class FallbackReason(str, Enum):
     TIME_BUDGET_EXHAUSTED = "TIME_BUDGET_EXHAUSTED"
     SEED_NOT_IMPROVED = "SEED_NOT_IMPROVED"
     SOLVER_ERROR = "SOLVER_ERROR"
+    COMMITMENT_INFEASIBLE = "COMMITMENT_INFEASIBLE"
 
 
 class Algorithm(str, Enum):
@@ -295,12 +296,17 @@ class ChargingRequestIn(APIModel):
     priority_weight: PositiveFloat = Field(description="Trọng số ưu tiên dương; không dựa vào tuổi tài khoản.")
     status: RequestStatus = Field(description="Trạng thái hiện tại của yêu cầu sạc.")
     locked_port_id: Identifier | None = Field(default=None, description="Cổng đã khóa cho phiên; CHARGING có khóa phải giữ nguyên cổng.")
+    committed_kwh: NonNegativeFloat | None = Field(default=None, description="Điện lưới đã cam kết cho cả phiên, kWh (gồm phần đã nạp), ghi khi người dùng xác nhận lịch (CONFIRMED). Chỉ cam kết số kWh, solver vẫn được dời giờ và cổng. Chỉ áp dụng cho CONFIRMED/CHARGING.")
+    commit_until: LocalDatetime | None = Field(default=None, description="Thời điểm cam kết hết hiệu lực (thường là departure_time); null nghĩa là tới giờ rời.")
+    hourly_rounding: bool = Field(default=False, description="Tùy chọn làm tròn theo giờ: khối sạc bắt đầu lúc :00, dài bội số 1 giờ, sạc xong xe giữ cổng tối đa 15 phút.")
 
     @model_validator(mode="after")
     def validate_interval(self) -> ChargingRequestIn:
-        """Kiểm tra xe rời đi sau thời điểm đến."""
+        """Kiểm tra xe rời đi sau thời điểm đến và cam kết không vượt nhu cầu."""
         if self.departure_time <= self.arrival_time:
             raise ValueError("departure_time phải > arrival_time")
+        if self.committed_kwh is not None and not is_leq(self.committed_kwh, self.energy_needed_kwh):
+            raise ValueError("committed_kwh không được vượt energy_needed_kwh")
         return self
 
 
@@ -314,6 +320,7 @@ class KPI(APIModel):
     fairness: float | None = Field(default=None, ge=0, le=1, description="Chỉ số Jain trên tỷ lệ điện đã phân bổ cho các yêu cầu cần giải. Null với kết quả cũ chưa đo.")
     cap_violations: NonNegativeInt = Field(description="Số vi phạm giới hạn công suất; nghiệm hợp lệ phải bằng 0.")
     interruptions: NonNegativeInt | None = Field(default=None, description="Số lần bật lại sau khi ngừng sạc.")
+    commitment_breaches: NonNegativeInt | None = Field(default=None, description="Số request không giữ được số kWh đã cam kết; null với kết quả cũ chưa đo.")
 
 
 class RequestResult(APIModel):
@@ -325,6 +332,8 @@ class RequestResult(APIModel):
     expected_soc: float | None = Field(ge=0, le=100, description="SOC dự kiến theo phần trăm; khi thiếu dữ liệu pin, dùng tỷ lệ đáp ứng tổng nhu cầu phiên.")
     estimated_cost_vnd: NonNegativeFloat = Field(description="Chi phí ước tính của phần điện năng cấp thêm, VND.")
     explanation: str = Field(min_length=1, description="Giải thích kết quả phân bổ bằng tiếng Việt.")
+    committed_kwh: NonNegativeFloat | None = Field(default=None, description="Số kWh còn phải giữ theo cam kết trong kỳ này; null khi request không có cam kết còn hiệu lực.")
+    commitment_met: bool | None = Field(default=None, description="Lịch có giữ đủ số kWh đã cam kết không; false thì Backend gửi thông báo khẩn.")
 
 
 class ScheduleItem(APIModel):
@@ -468,6 +477,50 @@ class BenchmarkResponse(APIModel):
     results: list[BenchmarkRun] = Field(description="Kết quả chi tiết theo thuật toán và lần lặp.")
 
 
+class FeasibilityRequest(APIModel):
+    """Đầu vào POST /ai/feasibility: snapshot cụm đã gồm xe mới và mã xe cần ước lượng."""
+
+    snapshot: OptimizeRequest = Field(description="Snapshot cụm như /ai/optimize, đã có request mới trong requests.")
+    request_id: Identifier = Field(description="Mã request mới cần ước lượng; phải có trong snapshot.requests.")
+    max_alternatives: int = Field(default=3, ge=0, le=3, strict=True, description="Số phương án khác tối đa (0–3).")
+
+    @model_validator(mode="after")
+    def validate_target(self) -> FeasibilityRequest:
+        """Request cần ước lượng phải nằm trong snapshot."""
+        if all(r.request_id != self.request_id for r in self.snapshot.requests):
+            raise ValueError("request_id phải có trong snapshot.requests")
+        return self
+
+
+class FeasibilityOption(APIModel):
+    """Ước lượng cho một cách đặt lịch: như yêu cầu, dời giờ, kéo dài giờ rời hoặc trạm khác."""
+
+    kind: Literal["AS_REQUESTED", "SHIFT_TIME", "EXTEND_DEPARTURE", "OTHER_STATION"] = Field(description="Loại phương án.")
+    station_id: Identifier = Field(description="Trạm của phương án.")
+    arrival_time: LocalDatetime = Field(description="Giờ đến của phương án, +07:00.")
+    departure_time: LocalDatetime = Field(description="Giờ rời của phương án, +07:00.")
+    expected_kwh: NonNegativeFloat = Field(description="Điện lưới dự kiến cấp được bằng phần công suất còn dư, kWh.")
+    shortfall_kwh: NonNegativeFloat = Field(description="Phần còn thiếu so với nhu cầu, kWh.")
+    expected_soc: float | None = Field(default=None, ge=0, le=100, description="SOC dự kiến khi rời, phần trăm; null khi thiếu dữ liệu pin.")
+    estimated_cost_vnd: NonNegativeFloat = Field(description="Chi phí điện ước tính, VND.")
+    port_id: Identifier | None = Field(default=None, description="Cổng dự kiến; null khi không xếp được.")
+    slot_start: SlotDatetime | None = Field(default=None, description="Đầu khối sạc dự kiến.")
+    slot_end: SlotDatetime | None = Field(default=None, description="Cuối khối sạc dự kiến (không gồm mốc này).")
+    explanation: str = Field(min_length=1, description="Giải thích ngắn bằng tiếng Việt.")
+
+
+class FeasibilityResponse(APIModel):
+    """Kết quả POST /ai/feasibility: ước lượng nhanh bằng LLF, không phải lịch chính thức."""
+
+    request_id: Identifier = Field(description="Mã request đã ước lượng.")
+    status: Literal["FULL", "PARTIAL", "NONE"] = Field(description="FULL: đủ nhu cầu; PARTIAL: thiếu một phần; NONE: không cấp được kWh nào.")
+    energy_needed_kwh: NonNegativeFloat = Field(description="Nhu cầu còn lại của xe mới, kWh.")
+    requested: FeasibilityOption = Field(description="Ước lượng cho đúng giờ và trạm người dùng chọn.")
+    alternatives: list[FeasibilityOption] = Field(default_factory=list, description="2–3 phương án tốt hơn khi không đủ; rỗng khi đã đủ hoặc không có phương án nào tốt hơn.")
+    commitments_kept: bool = Field(description="Lịch LLF ước lượng có giữ đủ kWh đã cam kết của các xe CONFIRMED hiện có không.")
+    solve_ms: NonNegativeFloat = Field(description="Thời gian xử lý, mili giây.")
+
+
 class ForecastHistoryItem(APIModel):
     """Số lượt xe thực tế trong một giờ lịch sử."""
 
@@ -560,7 +613,7 @@ class ForecastTrainResponse(APIModel):
 
 API_SCHEMAS: tuple[type[APIModel], ...] = (
     OptimizeRequest, OptimizeResponse, BenchmarkRequest, BenchmarkResponse,
-    ForecastRequest, ForecastResponse, ForecastTrainRequest, ForecastTrainResponse,
+    FeasibilityRequest, FeasibilityResponse, ForecastRequest, ForecastResponse, ForecastTrainRequest, ForecastTrainResponse,
 )
 
 

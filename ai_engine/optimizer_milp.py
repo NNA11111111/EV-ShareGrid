@@ -13,9 +13,10 @@ from time import perf_counter
 
 from . import settings
 from .baselines import solve_llf
-from .normalizer import NormProblem, Solution
+from .normalizer import NormProblem, Solution, hour_slot
 from .schemas import Algorithm, FallbackReason, SolverStatus
-from .settings import DECOMPOSE_THRESHOLD, EPS_KW, EPS_KWH, is_leq, is_zero, minimum_active_power, snap
+from .settings import (COMMIT_EPS_KWH, DECOMPOSE_THRESHOLD, EPS_KW, EPS_KWH, HOURLY_BLOCK_SLOTS,
+                       is_leq, is_zero, minimum_active_power, snap)
 from .validator import validate_solution
 
 
@@ -112,6 +113,32 @@ def polish(p: NormProblem, sol: Solution, fixed: dict[tuple[str, str, int], floa
             sol.shortfall[rid] = snap(max(0.0, left))
 
 
+def _energy(p: NormProblem, sol: Solution) -> dict[str, float]:
+    energy: dict[str, float] = defaultdict(float)
+    for (rid, _, _), kw in sol.power.items():
+        energy[rid] += kw * p.dt
+    return energy
+
+
+def commit_gap(p: NormProblem, sol: Solution, soft_only: bool = False) -> float:
+    """Tổng số kWh còn thiếu so với cam kết (EV-N06); soft_only chỉ tính cam kết hạ thành phạt."""
+    energy = _energy(p, sol)
+    return sum(max(0.0, r.commit_kwh - energy[rid]) for rid, r in p.requests.items()
+               if r.commit_kwh and (r.commit_soft or not soft_only))
+
+
+def hard_commits_kept(p: NormProblem, sol: Solution) -> bool:
+    """Nghiệm giữ đủ mọi cam kết cứng (không do cổng/trạm hỏng), dung sai COMMIT_EPS_KWH."""
+    energy = _energy(p, sol)
+    return all(energy[rid] + COMMIT_EPS_KWH >= r.commit_kwh for rid, r in p.requests.items()
+               if r.commit_kwh and not r.commit_soft)
+
+
+def commit_weight(p: NormProblem) -> float:
+    """Hệ số phạt cam kết hạ cấp so với 1 kWh thiếu điện có trọng số: lớn hơn mọi priority."""
+    return 10 * (1 + max((r.priority_weight for r in p.requests.values()), default=1.0))
+
+
 def time_groups(p: NormProblem) -> tuple[int, int]:
     """Trả (số slot mỗi khối gộp, slot bắt đầu gộp) theo cấu hình MPC."""
     k = settings.MPC_BLOCK_MINUTES // 15
@@ -156,7 +183,7 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float],
     if lp:
         for r in p.requests.values():
             if r.candidate_ports and (len(r.candidate_ports)>1 or len(r.active_slots)>2
-                                      or r.request_id in p.prior_on_slot):
+                                      or r.request_id in p.prior_on_slot or r.hourly_rounding):
                 lp=False
                 break
             for pid in r.candidate_ports:
@@ -184,6 +211,11 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float],
             parameters += "\ntiming/clocktype = 1"
         m.SetSolverSpecificParametersAsString(parameters)
     ps, xs, gaps, floors = {}, {}, {}, {}
+    # Cam kết kWh: cứng thì chặn biến thiếu điện; hạ cấp (cổng/trạm hỏng) thì phạt rất nặng.
+    commit_gaps: dict[str, object] = {}
+    has_hard_commit = False
+    # Slot xe làm tròn theo giờ còn giữ cổng sau khi sạc xong: chặn xe khác dùng cổng đó.
+    holds: dict[tuple[str, int], list] = defaultdict(list)
     # Biến dùng chung cho mọi slot 15 phút trong cùng khối gộp: (rid, pid, slot đại diện).
     shared: dict[tuple[str, str, int], tuple] = {}
     ports, stations, grid = defaultdict(list),defaultdict(list),defaultdict(list)
@@ -194,6 +226,13 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float],
         on_by_slot = defaultdict(list)
         seed_slots = set()
         gap = gaps[rid] = m.NumVar(0,r.remaining_kwh,"")
+        if r.commit_kwh:
+            if r.commit_soft:
+                cg = commit_gaps[rid] = m.NumVar(0, r.commit_kwh, "")
+                m.Add(cg >= gap - (r.remaining_kwh - r.commit_kwh))
+            else:
+                gap.SetUb(max(0.0, r.remaining_kwh - r.commit_kwh))
+                has_hard_commit = True
         if r.priority_weight not in floors:
             floors[r.priority_weight] = m.NumVar(0,1,"")
         m.Add(r.remaining_kwh*floors[r.priority_weight]<=r.remaining_kwh-gap)
@@ -262,6 +301,8 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float],
             m.Add(m.Sum(picks)<=1)
         if on_by_slot:
             previous_on = p.prior_on_slot.get(rid)
+            rounding = (r.hourly_rounding and previous_on is None
+                        and not any(k[0] == rid for k in fixed))
             starts = []
             for t, indicators in on_by_slot.items():
                 if aggregated and t - 1 in on_by_slot and group(t - 1) == group(t):
@@ -272,15 +313,40 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float],
                 m.Add(start >= on - before)
                 m.Add(start <= on)
                 m.Add(start <= 1 - before)
+                if rounding and not hour_slot(p, t):
+                    m.Add(start == 0)  # Làm tròn theo giờ: khối chỉ bắt đầu lúc :00.
                 starts.append(start)
                 hints.append((start, int(t in seed_slots and t - 1 not in seed_slots
                                          and t - 1 != previous_on)))
             m.Add(m.Sum(starts) <= int(previous_on is None))
+            if rounding:
+                # Số slot sạc L = 4q - e: khối làm tròn lên bội số 1 giờ, e = 1 nghĩa là xe giữ
+                # cổng thêm 1 slot (15 phút) sau khi sạc xong; slot giữ đó phải còn trong giờ đỗ
+                # và không có xe khác cấp điện tại cổng.
+                blocks = m.IntVar(0, p.T // HOURLY_BLOCK_SLOTS + 1, "")
+                idle = m.BoolVar("")
+                m.Add(m.Sum([x for xs_t in on_by_slot.values() for x in xs_t])
+                      == HOURLY_BLOCK_SLOTS * blocks - idle)
+                for pid in r.candidate_ports:
+                    for t in sorted(on_by_slot):
+                        x_prev = xs.get((rid, pid, t))
+                        if x_prev is None:
+                            continue
+                        nxt = t + 1
+                        if nxt >= p.T:
+                            continue
+                        x_next = xs.get((rid, pid, nxt))
+                        if x_next is None or nxt >= r.departure_slot:
+                            m.Add(idle <= 1 - x_prev)  # Khối kết thúc sát giờ rời/đóng cửa: không giữ cổng.
+                            continue
+                        hold = m.NumVar(0, 1, "")
+                        m.Add(hold >= x_prev - x_next + idle - 1)
+                        holds[pid, nxt].append(hold)
         m.Add(m.Sum(energy)+gap==r.remaining_kwh)
     switches={}
     for (pid,t),vs in ports.items():
         total=m.Sum(vs)
-        m.Add(total<=1)
+        m.Add(total+m.Sum(holds.get((pid,t),[]))<=1)
         if p.ports[pid].control_type=="ON_OFF_SWITCH":
             switches[pid,t]=total
     for pid,t in sorted(switches.keys()|{(pid,t+1) for pid,t in switches if t+1<p.T}):
@@ -291,6 +357,9 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float],
         penalties.append(d)
     for (sid,t),vs in stations.items():
         m.Add(m.Sum(vs)<=p.stations[sid].station_power_kw)
+    seed_energy = _energy(p, seed)
+    # LLF không giữ cứng được cam kết; khi seed phá cam kết cứng thì cam kết đứng trên mốc seed.
+    seed_kept = hard_commits_kept(p, seed)
     for t, vs in grid.items():
         m.Add(m.Sum(vs)<=peak)
         if p.grid_limit_by_slot is not None:
@@ -301,8 +370,16 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float],
                 *[-floors[w] for w in sorted(floors,reverse=True)],m.Sum(costs),peak+m.Sum(penalties)]
     names=["shortfall",*[f"fairness_w{w:g}" for w in sorted(floors,reverse=True)],"cost","peak_stability"]
     short_expr = objectives[0]
+    commit_expr = m.Sum(list(commit_gaps.values())) if commit_gaps else None
+    if commit_expr is not None:
+        objectives = [commit_expr, *objectives]
+        names = ["commitment", *names]
     if single:
-        objectives=[objectives[0]*(1000*max(p.price, default=1)+1)+m.Sum(costs)]
+        big = 1000*max(p.price, default=1)+1
+        weighted_obj = short_expr*big+m.Sum(costs)
+        if commit_expr is not None:
+            weighted_obj += commit_expr*(big*commit_weight(p))
+        objectives=[weighted_obj]
         names=["weighted"]
     timings["model_build"] = (perf_counter()-begin)*1000 - timings["llf_seed"]
     def weighted_shortfall(solution: Solution) -> float:
@@ -310,8 +387,12 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float],
 
     seed_weighted = weighted_shortfall(seed)
     seed_total = sum(seed.shortfall[r] for r in gaps)
-    m.Add(short_expr <= seed_weighted + EPS_KWH)
-    m.Add(m.Sum(list(gaps.values())) <= seed_total + EPS_KWH)
+    seed_soft = sum(max(0.0, p.requests[r].commit_kwh - seed_energy[r]) for r in commit_gaps)
+    if seed_kept:
+        m.Add(short_expr <= seed_weighted + EPS_KWH)
+        m.Add(m.Sum(list(gaps.values())) <= seed_total + EPS_KWH)
+        if commit_expr is not None:
+            m.Add(commit_expr <= seed_soft + EPS_KWH)
     # Bound cumulative rounding error for a whole slot and for a long session.
     rounding_error = EPS_KW / max(1, len(p.requests), p.T * p.dt)
     best=seed
@@ -333,6 +414,9 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float],
             continue
         if status not in (m.OPTIMAL,m.FEASIBLE):
             LOG.info("Tầng %d: OR-Tools status=%s", i, status)
+            if status == m.INFEASIBLE and has_hard_commit and not seed_kept:
+                # Không lịch nào giữ đủ mọi số kWh đã cam kết: trả LLF (ưu tiên xe có cam kết).
+                return _stop(best, FallbackReason.COMMITMENT_INFEASIBLE)
             if aggregated and status == m.INFEASIBLE:
                 # Lưới gộp không biểu diễn được lịch tốt bằng nghiệm LLF ban đầu.
                 return _stop(best, FallbackReason.SEED_NOT_IMPROVED)
@@ -358,18 +442,23 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float],
                 sol.assign[rid] = pid
                 sol.power[k] = kw
         polish(p, sol, fixed)
-        report = validate_solution(p, sol)
+        report = validate_solution(p, sol, strict=True)
         if not report.ok:
             LOG.info("Tầng %d: validator từ chối nghiệm: %s", i, report.violations[:3])
             return _stop(best, FallbackReason.SOLVER_ERROR)
         weighted = weighted_shortfall(sol)
+        soft = commit_gap(p, sol, soft_only=True)
         # Sai số dung sai sau polish được coi là bằng nhau, không phải nghiệm tệ hơn.
         tol = max(EPS_KWH, POLISH_KW * p.dt * len(p.requests))
-        if (not is_leq(weighted, min(seed_weighted, weighted_shortfall(best)), tol)
-                or not is_leq(sum(sol.shortfall.values()), seed_total, tol)):
+        refs = ([seed] if seed_kept else []) + ([best] if best is not seed else [])
+        if (any(not is_leq(soft, commit_gap(p, ref, soft_only=True), tol)
+                or (is_leq(commit_gap(p, ref, soft_only=True), soft, tol)
+                    and not is_leq(weighted, weighted_shortfall(ref), tol)) for ref in refs)
+                or (seed_kept and not is_leq(sum(sol.shortfall.values()), seed_total, tol))):
             LOG.info("Tầng %d: nghiệm vượt giới hạn điện thiếu", i)
             return _stop(best, FallbackReason.SOLVER_ERROR)
-        if status == m.FEASIBLE and i == 0 and is_leq(seed_weighted, weighted) and not single:
+        if (status == m.FEASIBLE and i == 0 and seed_kept and is_leq(seed_soft, soft)
+                and is_leq(seed_weighted, weighted) and not single):
             # Ràng buộc seed đã có trong mô hình. Dùng thời gian còn lại cho các tầng sau.
             last_reason = FallbackReason.SEED_NOT_IMPROVED
             continue
@@ -440,7 +529,12 @@ def _weighted(p: NormProblem, sol: Solution) -> float:
 
 
 def _better(p: NormProblem, a: Solution, b: Solution) -> bool:
-    """a tốt hơn b theo thứ tự từ điển: thiếu điện có trọng số, rồi chi phí điện."""
+    """a tốt hơn b theo thứ tự từ điển: thiếu so với cam kết, thiếu điện có trọng số, rồi chi phí điện."""
+    ca, cb = commit_gap(p, a), commit_gap(p, b)
+    if not is_leq(ca, cb, COMMIT_EPS_KWH):
+        return False
+    if ca < cb - COMMIT_EPS_KWH:
+        return True
     wa, wb = _weighted(p, a), _weighted(p, b)
     if not is_leq(wa, wb, EPS_KWH):
         return False
@@ -475,6 +569,7 @@ def master_budgets(p: NormProblem, seed: Solution, deadline: float) -> tuple[dic
     ms = int((deadline - perf_counter()) * 1000)
     if m is not None and ms > 50:
         big = 1000 * max(p.price, default=1) + 1
+        heavy = big * commit_weight(p)
         by_station: dict[tuple[str, int], list] = defaultdict(list)
         by_port: dict[tuple[str, int], list] = defaultdict(list)
         by_slot: dict[int, list] = defaultdict(list)
@@ -503,9 +598,15 @@ def master_budgets(p: NormProblem, seed: Solution, deadline: float) -> tuple[dic
                 by_slot[t].append(v)
                 energy.append(v)
                 objective.append(v * (dt * p.price[t]))
-            gap = m.NumVar(0, need, "")
+            # Cam kết: phần còn phải cấp sau slot đóng băng; cứng thì chặn thiếu điện, hạ cấp thì phạt nặng.
+            promise = min(need, max(0.0, r.commit_kwh - frozen_energy[rid]))
+            gap = m.NumVar(0, need - promise if promise and not r.commit_soft else need, "")
             m.Add(m.Sum(energy) * dt + gap == need)
             objective.append(gap * (big * r.priority_weight))
+            if promise and r.commit_soft:
+                cg = m.NumVar(0, promise, "")
+                m.Add(cg >= gap - (need - promise))
+                objective.append(cg * heavy)
         for (pid, t), vs in by_port.items():
             m.Add(m.Sum(vs) <= p.ports[pid].max_power_kw)
         for (sid, t), vs in by_station.items():
@@ -575,7 +676,7 @@ def _solve_station(sub: NormProblem, seed: Solution) -> Solution:
     if len(sub.requests) <= settings.STATION_MILP_LIMIT and sub.time_budget_ms > 50:
         try:
             sol = _optimize(sub, True, seed, Algorithm.MASTER_LP, single=True)
-            if validate_solution(sub, sol).ok:
+            if validate_solution(sub, sol, strict=sol.algorithm == Algorithm.MASTER_LP).ok:
                 return sol
         except Exception as exc:  # Bài toán con lỗi không được làm hỏng cả cụm.
             LOG.info("Trạm %s: MILP lỗi, giữ LLF: %s", next(iter(sub.stations)), exc)
@@ -664,10 +765,11 @@ def solve_master_lp(problem: NormProblem, time_budget_ms: int | None = None) -> 
         combined.shortfall.update(sol.shortfall)
     for rid, r in p.requests.items():
         combined.shortfall.setdefault(rid, r.remaining_kwh)
-    report = validate_solution(p, combined)
+    report = validate_solution(p, combined, strict=True)
     if not report.ok:
         LOG.info("Master LP: validator từ chối nghiệm ghép: %s", report.violations[:3])
-        return keep_seed(FallbackReason.SOLVER_ERROR)
+        broken = any(v.code == "COMMITMENT" for v in report.violations)
+        return keep_seed(FallbackReason.COMMITMENT_INFEASIBLE if broken else FallbackReason.SOLVER_ERROR)
     if not _better(p, combined, seed):
         return keep_seed(FallbackReason.SEED_NOT_IMPROVED)
     timings["total"] = (perf_counter() - start) * 1000

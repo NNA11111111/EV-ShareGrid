@@ -31,6 +31,8 @@ class _BookingScreenState extends State<BookingScreen> {
   late DateTime _departure;
   double _socNow = 30;
   double _socTarget = 80;
+  // Tùy chọn "Làm tròn theo giờ" (EV-N06), mặc định tắt.
+  bool _hourlyRounding = false;
   bool _loadingData = false;
   bool _loadingStation = false;
   bool _submitting = false;
@@ -164,6 +166,7 @@ class _BookingScreenState extends State<BookingScreen> {
         departureTime: _departure.toIso8601String(),
         socNow: _socNow,
         socTarget: _socTarget,
+        hourlyRounding: _hourlyRounding,
         idempotencyKey: 'booking-${DateTime.now().microsecondsSinceEpoch}',
       );
       if (mounted) context.go('/schedule', extra: result);
@@ -517,6 +520,18 @@ class _BookingScreenState extends State<BookingScreen> {
                     ),
                   ),
                 ],
+              ),
+            ),
+            SwitchListTile(
+              key: const Key('hourly-rounding'),
+              contentPadding: EdgeInsets.zero,
+              value: _hourlyRounding,
+              onChanged: (value) => setState(() => _hourlyRounding = value),
+              title: const BoldText('Làm tròn theo giờ', size: 14),
+              subtitle: const MutedText(
+                'Khối sạc bắt đầu lúc :00 và dài tròn giờ. Sạc xong vui lòng '
+                'rời cổng trong 15 phút.',
+                size: 12,
               ),
             ),
           ],

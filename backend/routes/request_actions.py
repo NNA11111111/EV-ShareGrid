@@ -45,17 +45,37 @@ def confirm_request(
                 status = _row_value(row, "status", 0)
                 if status not in {"SCHEDULED", "CONFIRMED"}:
                     raise HTTPException(status_code=409, detail=f"Request cannot be confirmed from status {status}")
+                # Cam kết kWh (EV-N06): số kWh lịch hiện tại cấp được cho cả phiên, tới giờ rời.
+                # Xác nhận lại không đổi cam kết đang có.
                 cursor.execute(
-                    "UPDATE charging_request SET status = 'CONFIRMED' WHERE request_id = %s AND user_id = %s",
+                    """
+                    UPDATE charging_request
+                    SET committed_kwh = CASE WHEN status = 'CONFIRMED' AND committed_kwh IS NOT NULL
+                                             THEN committed_kwh
+                                             ELSE GREATEST(0, energy_needed_kwh - COALESCE(shortfall_kwh, 0)) END,
+                        commit_until = CASE WHEN status = 'CONFIRMED' AND commit_until IS NOT NULL
+                                            THEN commit_until ELSE departure_time END,
+                        status = 'CONFIRMED'
+                    WHERE request_id = %s AND user_id = %s
+                    RETURNING committed_kwh, commit_until
+                    """,
                     (request_id, user.user_id),
                 )
+                promise = cursor.fetchone()
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Could not confirm charging request") from exc
     finally:
         connection.close()
-    return {"request_id": request_id, "status": "CONFIRMED"}
+    committed = _row_value(promise, "committed_kwh", 0) if promise is not None else None
+    until = _row_value(promise, "commit_until", 1) if promise is not None else None
+    return {
+        "request_id": request_id,
+        "status": "CONFIRMED",
+        "committed_kwh": float(committed) if committed is not None else None,
+        "commit_until": until.isoformat() if until is not None else None,
+    }
 
 
 @router.post("/{request_id}/cancel")

@@ -22,6 +22,7 @@ FALLBACK_TEXT = {
     FallbackReason.TIME_BUDGET_EXHAUSTED: "bộ giải chính hết ngân sách thời gian",
     FallbackReason.SEED_NOT_IMPROVED: "MILP không cải thiện được nghiệm ban đầu trong thời gian cho phép",
     FallbackReason.SOLVER_ERROR: "bộ giải chính gặp lỗi",
+    FallbackReason.COMMITMENT_INFEASIBLE: "không có lịch nào giữ đủ mọi số kWh đã cam kết trong công suất hiện có",
 }
 
 
@@ -76,7 +77,8 @@ def evaluate(req: OptimizeRequest, solver: Solver = solve, asap: bool = False) -
         results=annotate_fallback(results,sol.fallback_reason)
     response=OptimizeResponse(status=sol.status,algorithm=sol.algorithm,solve_ms=0,
         fallback_reason=sol.fallback_reason,
-        kpi=compute_kpi(p,sol).model_copy(update={"interruptions":report.interruptions}),
+        kpi=compute_kpi(p,sol).model_copy(update={"interruptions":report.interruptions,
+                                                  "commitment_breaches":len(report.commitment_breaches)}),
         request_results=results,
         schedules=to_response_slots(p,((*key,kw) for key,kw in sol.power.items())))
     stages["build"]=_ms(mark)
