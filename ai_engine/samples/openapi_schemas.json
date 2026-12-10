@@ -2180,6 +2180,200 @@
       ],
       "title": "ForecastResponse",
       "type": "object"
+    },
+    "ForecastTrainRequest": {
+      "$defs": {
+        "ForecastHistoryItem": {
+          "additionalProperties": false,
+          "description": "Số lượt xe thực tế trong một giờ lịch sử.",
+          "properties": {
+            "hour_start": {
+              "description": "Đầu giờ quan sát ISO-8601 +07:00, phút và giây bằng 0.",
+              "format": "date-time",
+              "title": "Hour Start",
+              "type": "string"
+            },
+            "arrivals": {
+              "description": "Số lượt xe đến trong giờ, số nguyên không âm.",
+              "minimum": 0,
+              "title": "Arrivals",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "hour_start",
+            "arrivals"
+          ],
+          "title": "ForecastHistoryItem",
+          "type": "object"
+        },
+        "ForecastModel": {
+          "description": "Tên mô hình dự báo số lượt xe theo giờ.",
+          "enum": [
+            "HOURLY_MEAN",
+            "RANDOM_FOREST",
+            "XGBOOST",
+            "BEST"
+          ],
+          "title": "ForecastModel",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Đầu vào POST /ai/forecast/train: huấn luyện lại model dự báo của một cụm.",
+      "properties": {
+        "cluster_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Mã cụm trạm.",
+          "title": "Cluster Id"
+        },
+        "history": {
+          "description": "Lượt check-in thực tế theo giờ, đã điền 0 cho giờ không có lượt; không trùng giờ.",
+          "items": {
+            "$ref": "#/$defs/ForecastHistoryItem"
+          },
+          "minItems": 2,
+          "title": "History",
+          "type": "array"
+        },
+        "models": {
+          "description": "Model cần huấn luyện; Hourly Mean luôn được huấn luyện kèm làm mốc. Không nhận BEST.",
+          "items": {
+            "$ref": "#/$defs/ForecastModel"
+          },
+          "title": "Models",
+          "type": "array"
+        },
+        "seed": {
+          "default": 42,
+          "description": "Hạt giống ngẫu nhiên.",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "title": "Seed",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cluster_id",
+        "history"
+      ],
+      "title": "ForecastTrainRequest",
+      "type": "object"
+    },
+    "ForecastTrainResponse": {
+      "$defs": {
+        "ForecastModel": {
+          "description": "Tên mô hình dự báo số lượt xe theo giờ.",
+          "enum": [
+            "HOURLY_MEAN",
+            "RANDOM_FOREST",
+            "XGBOOST",
+            "BEST"
+          ],
+          "title": "ForecastModel",
+          "type": "string"
+        },
+        "ForecastTrainResult": {
+          "additionalProperties": false,
+          "description": "Kết quả huấn luyện một model.",
+          "properties": {
+            "requested_model": {
+              "$ref": "#/$defs/ForecastModel",
+              "description": "Model được yêu cầu."
+            },
+            "model": {
+              "$ref": "#/$defs/ForecastModel",
+              "description": "Model thực tế đã lưu; dưới 14 ngày dữ liệu sẽ là HOURLY_MEAN."
+            },
+            "metrics": {
+              "additionalProperties": {
+                "minimum": 0,
+                "type": "number"
+              },
+              "description": "MAE và RMSE trên 20% giờ cuối (time-series split).",
+              "title": "Metrics",
+              "type": "object"
+            },
+            "warnings": {
+              "description": "Cảnh báo, ví dụ thiếu dữ liệu.",
+              "items": {
+                "type": "string"
+              },
+              "title": "Warnings",
+              "type": "array"
+            },
+            "artifact": {
+              "description": "Đường dẫn artifact trong AI Engine.",
+              "title": "Artifact",
+              "type": "string"
+            }
+          },
+          "required": [
+            "requested_model",
+            "model",
+            "metrics",
+            "artifact"
+          ],
+          "title": "ForecastTrainResult",
+          "type": "object"
+        }
+      },
+      "additionalProperties": false,
+      "description": "Kết quả POST /ai/forecast/train.",
+      "properties": {
+        "cluster_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "integer"
+            }
+          ],
+          "description": "Mã cụm trạm.",
+          "title": "Cluster Id"
+        },
+        "trained_hours": {
+          "description": "Số giờ lịch sử đã dùng.",
+          "exclusiveMinimum": 0,
+          "title": "Trained Hours",
+          "type": "integer"
+        },
+        "trained_until": {
+          "description": "Giờ quan sát cuối cùng.",
+          "format": "date-time",
+          "title": "Trained Until",
+          "type": "string"
+        },
+        "best_model": {
+          "$ref": "#/$defs/ForecastModel",
+          "description": "Model có MAE holdout nhỏ nhất."
+        },
+        "results": {
+          "description": "Kết quả từng model.",
+          "items": {
+            "$ref": "#/$defs/ForecastTrainResult"
+          },
+          "title": "Results",
+          "type": "array"
+        }
+      },
+      "required": [
+        "cluster_id",
+        "trained_hours",
+        "trained_until",
+        "best_model",
+        "results"
+      ],
+      "title": "ForecastTrainResponse",
+      "type": "object"
     }
   }
 }

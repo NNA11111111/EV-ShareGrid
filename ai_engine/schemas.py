@@ -520,9 +520,46 @@ class ForecastResponse(APIModel):
         return self
 
 
+class ForecastTrainRequest(APIModel):
+    """Đầu vào POST /ai/forecast/train: huấn luyện lại model dự báo của một cụm."""
+
+    cluster_id: Identifier = Field(description="Mã cụm trạm.")
+    history: list[ForecastHistoryItem] = Field(min_length=2, description="Lượt check-in thực tế theo giờ, đã điền 0 cho giờ không có lượt; không trùng giờ.")
+    models: list[ForecastModel] = Field(default_factory=lambda: [ForecastModel.RANDOM_FOREST, ForecastModel.XGBOOST], description="Model cần huấn luyện; Hourly Mean luôn được huấn luyện kèm làm mốc. Không nhận BEST.")
+    seed: NonNegativeInt = Field(default=42, le=4294967295, description="Hạt giống ngẫu nhiên.")
+
+    @model_validator(mode="after")
+    def validate_train(self) -> ForecastTrainRequest:
+        if ForecastModel.BEST in self.models:
+            raise ValueError("models không nhận BEST")
+        if len({item.hour_start for item in self.history}) != len(self.history):
+            raise ValueError("hour_start trong history không được trùng")
+        return self
+
+
+class ForecastTrainResult(APIModel):
+    """Kết quả huấn luyện một model."""
+
+    requested_model: ForecastModel = Field(description="Model được yêu cầu.")
+    model: ForecastModel = Field(description="Model thực tế đã lưu; dưới 14 ngày dữ liệu sẽ là HOURLY_MEAN.")
+    metrics: dict[str, NonNegativeFloat] = Field(description="MAE và RMSE trên 20% giờ cuối (time-series split).")
+    warnings: list[str] = Field(default_factory=list, description="Cảnh báo, ví dụ thiếu dữ liệu.")
+    artifact: str = Field(description="Đường dẫn artifact trong AI Engine.")
+
+
+class ForecastTrainResponse(APIModel):
+    """Kết quả POST /ai/forecast/train."""
+
+    cluster_id: Identifier = Field(description="Mã cụm trạm.")
+    trained_hours: PositiveInt = Field(description="Số giờ lịch sử đã dùng.")
+    trained_until: HourDatetime = Field(description="Giờ quan sát cuối cùng.")
+    best_model: ForecastModel = Field(description="Model có MAE holdout nhỏ nhất.")
+    results: list[ForecastTrainResult] = Field(description="Kết quả từng model.")
+
+
 API_SCHEMAS: tuple[type[APIModel], ...] = (
     OptimizeRequest, OptimizeResponse, BenchmarkRequest, BenchmarkResponse,
-    ForecastRequest, ForecastResponse,
+    ForecastRequest, ForecastResponse, ForecastTrainRequest, ForecastTrainResponse,
 )
 
 

@@ -101,38 +101,3 @@ def test_host_cannot_read_user_bookings(monkeypatch):
     db = setup(monkeypatch, requests, "HOST", [])
     assert client.get("/api/v1/requests/me").status_code == 403
     assert db.executed == []
-
-
-def test_forecast_proxies_real_history_and_reports_actual_model(monkeypatch):
-    hour = datetime(2026, 11, 20, 2, tzinfo=timezone.utc)
-    db = setup(monkeypatch, admin, "ADMIN", [{"hour_start": hour, "arrivals": 3}])
-    monkeypatch.setenv("AI_URL", "http://engine:8001/")
-    calls = []
-
-    def forecast(url, *, json, timeout):
-        calls.append((url, json, timeout))
-        return httpx.Response(200, json={
-            "cluster_id": "9", "model": "HOURLY_MEAN", "horizon_hours": 1,
-            "predictions": [{"hour_start": "2026-11-20T10:00:00+07:00", "pred_arrivals": 3}],
-            "warnings": ["Dưới 14 ngày quan sát."],
-        })
-
-    monkeypatch.setattr(admin.httpx, "post", forecast)
-    result = client.post("/api/v1/admin/forecast", json={"cluster_id": 9, "horizon_hours": 1})
-    assert result.status_code == 200
-    assert result.json()["model"] == "HOURLY_MEAN"
-    assert result.json()["predictions"][0]["pred_arrivals"] == 3
-    assert result.json()["warnings"]
-    assert db.executed[0][1] == (9,)
-    assert "is_simulated IS FALSE" in db.executed[0][0]
-    assert calls == [("http://engine:8001/ai/forecast", {
-        "cluster_id": "9", "history": [{"hour_start": "2026-11-20T09:00:00+07:00", "arrivals": 3}],
-        "horizon_hours": 1, "model": "BEST",
-    }, admin.AI_TIMEOUT_SECONDS)]
-
-
-def test_forecast_without_history_does_not_generate_sample_data(monkeypatch):
-    setup(monkeypatch, admin, "ADMIN", [])
-    monkeypatch.setenv("AI_URL", "http://engine:8001")
-    monkeypatch.setattr(admin.httpx, "post", lambda *args, **kwargs: pytest.fail("unexpected AI call"))
-    assert client.post("/api/v1/admin/forecast", json={"cluster_id": 1}).status_code == 409

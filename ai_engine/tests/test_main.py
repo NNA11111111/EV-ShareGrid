@@ -158,3 +158,27 @@ def test_pool_reuses_warm_worker_and_reports_wall_time() -> None:
     assert body["status"]!="ERROR"
     assert body["stage_ms"]["worker"]<=body["solve_ms"]<=elapsed
     assert {"normalize","solve","build","dispatch"}<=set(body["stage_ms"])
+
+
+def test_forecast_train_then_predict_uses_trained_model(tmp_path, monkeypatch) -> None:
+    """Huấn luyện qua API rồi dự báo: đủ 14 ngày thì dùng model đã train, có MAE/RMSE."""
+    from datetime import datetime, timedelta, timezone
+
+    from ai_engine import forecast as fc
+
+    monkeypatch.setattr(fc, "MODELS", tmp_path)
+    monkeypatch.setattr(fc.train_many, "__kwdefaults__", {**fc.train_many.__kwdefaults__, "models_dir": tmp_path})
+    monkeypatch.setattr(fc.forecast, "__kwdefaults__", {**fc.forecast.__kwdefaults__, "models_dir": tmp_path})
+    start = datetime(2026, 11, 1, tzinfo=timezone(timedelta(hours=7)))
+    history = [{"hour_start": (start + timedelta(hours=i)).isoformat(),
+                "arrivals": (5 if 17 <= (start + timedelta(hours=i)).hour < 20 else 1)} for i in range(15 * 24)]
+    trained = client.post("/ai/forecast/train", json={"cluster_id": "C9", "history": history,
+                                                      "models": ["RANDOM_FOREST"]})
+    assert trained.status_code == 200
+    body = trained.json()
+    assert {r["requested_model"] for r in body["results"]} == {"HOURLY_MEAN", "RANDOM_FOREST"}
+    assert all({"mae", "rmse"} <= set(r["metrics"]) for r in body["results"])
+    predicted = client.post("/ai/forecast", json={"cluster_id": "C9", "history": history, "model": "BEST"}).json()
+    assert predicted["model"] == body["best_model"] and predicted["metrics"]
+    assert client.post("/ai/forecast/train", json={"cluster_id": "C9", "history": history,
+                                                   "models": ["BEST"]}).status_code == 422

@@ -23,7 +23,7 @@ EV ShareGrid là nền tảng **điều phối sạc xe điện và tối ưu l�
 - Biểu giá điện theo khung giờ (TOU EVN) để dời sạc sang giờ rẻ.
 - Request mới và request cũ còn hoạt động được tối ưu **chung một pool** theo cụm + horizon.
 - Mô phỏng phiên sạc (simulator) để demo/đánh giá.
-- Model phụ: **dự báo số lượt request theo giờ**.
+- Model phụ: **dự báo số lượt check-in thực tế theo giờ** (chốt 10/12/2026: mỗi request có check-in đếm một lần theo giờ phiên sạc đầu tiên, giờ trống điền 0; dữ liệu mô phỏng chỉ dùng khi bật và mang nhãn SIMULATED).
 
 **Ngoài phạm vi (không được đưa vào input/UI như dữ liệu thật)**
 - Điện mặt trời (`solar_kw`), tải thiết yếu (`critical_load_kw`), tải toàn khu theo giờ, thời tiết, profile tải lưới biến thiên.
@@ -64,6 +64,7 @@ Backend commit (transaction ngắn, advisory lock theo cụm, kiểm tra input_v
 | `POST /ai/optimize` | Backend → AI | Input Snapshot JSON → Output Schedule JSON |
 | `POST /ai/benchmark` | Backend → AI | Chạy các thuật toán trên cùng scenario/seed |
 | `POST /ai/forecast` | Backend → AI | Dự báo `pred_arrivals` 24 h tới |
+| `POST /ai/forecast/train` | Backend → AI | Huấn luyện lại Hourly Mean + RF/XGBoost, trả MAE/RMSE |
 
 ## 4. Vai trò & chức năng
 

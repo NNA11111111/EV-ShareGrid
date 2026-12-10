@@ -47,7 +47,7 @@ class AdminCursor:
                 "metrics_json": {"solve_ms": 2.5},
                 "measured_at": datetime(2026, 11, 19, tzinfo=timezone.utc),
             }]
-        elif "SELECT df.forecast_id" in normalized:
+        elif "df.forecast_id" in normalized and "FROM demand_forecast" in normalized:
             self.many = [{
                 "forecast_id": 5,
                 "cluster_id": 7,

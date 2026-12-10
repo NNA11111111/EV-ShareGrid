@@ -125,6 +125,8 @@ void main() {
         return {
           'cluster_id': '8',
           'model': 'HOURLY_MEAN',
+          'data_label': 'REAL',
+          'metrics': {'mae': 0.5, 'rmse': 0.75},
           'warnings': ['Dưới 14 ngày quan sát.'],
           'predictions': [
             {'hour_start': '2026-11-21T08:00:00+07:00', 'pred_arrivals': 2},
@@ -148,5 +150,59 @@ void main() {
     expect(find.textContaining('Mô hình thực tế HOURLY_MEAN'), findsOneWidget);
     expect(find.text('Dưới 14 ngày quan sát.'), findsOneWidget);
     expect(find.text('2 lượt'), findsOneWidget);
+    expect(
+      find.text('Nhãn: Dự báo · từ lượt check-in thực tế'),
+      findsOneWidget,
+    );
+    expect(find.text('MAE 0,50 · RMSE 0,75 lượt/giờ'), findsOneWidget);
+  });
+
+  testWidgets('Admin huấn luyện lại mô hình và xem MAE/RMSE từng model', (
+    tester,
+  ) async {
+    final client = _client('ADMIN', (request) {
+      if (request.method == 'POST') {
+        expect(request.url.path, '/api/v1/admin/forecast/train');
+        expect(jsonDecode(request.body)['cluster_id'], 8);
+        return {
+          'cluster_id': '8',
+          'trained_hours': 360,
+          'best_model': 'RANDOM_FOREST',
+          'data_label': 'SIMULATED',
+          'results': [
+            {
+              'requested_model': 'HOURLY_MEAN',
+              'model': 'HOURLY_MEAN',
+              'metrics': {'mae': 0.8, 'rmse': 1.1},
+            },
+            {
+              'requested_model': 'RANDOM_FOREST',
+              'model': 'RANDOM_FOREST',
+              'metrics': {'mae': 0.6, 'rmse': 0.9},
+            },
+          ],
+        };
+      }
+      return {
+        'data': [
+          {'cluster_id': 8, 'name': 'Cụm thử'},
+        ],
+      };
+    });
+    await _signIn(client);
+    await tester.pumpWidget(
+      EvShareGridApp(initialLocation: '/admin/forecast', api: client),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Huấn luyện lại mô hình'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining(
+        'Đã huấn luyện 360 giờ lịch sử · Tốt nhất RANDOM_FOREST',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Nhãn: Dự báo · dữ liệu Mô phỏng'), findsOneWidget);
+    expect(find.text('MAE 0,60 · RMSE 0,90 lượt/giờ'), findsOneWidget);
   });
 }
