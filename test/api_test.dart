@@ -63,6 +63,8 @@ void main() {
     expect(requests[2].method, 'POST');
     expect(requests[2].url.path, '/api/v1/requests');
     expect(jsonDecode(requests[2].body)['vehicle_id'], 101);
+    // Tùy chọn "Làm tròn theo giờ" mặc định tắt (EV-N06).
+    expect(jsonDecode(requests[2].body)['hourly_rounding'], false);
     expect(result['request_id'], 31);
   });
 

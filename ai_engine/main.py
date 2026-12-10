@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 
 from .baselines import solve_llf
 from .schemas import (BenchmarkRequest, BenchmarkResponse, BenchmarkRun, BenchmarkSummary,
-                      FallbackReason, ForecastRequest, ForecastResponse, ForecastTrainRequest,
+                      FallbackReason, FeasibilityRequest, FeasibilityResponse, ForecastRequest, ForecastResponse, ForecastTrainRequest,
                       ForecastTrainResponse, KPI, OptimizeRequest,
                       OptimizeResponse, SolverStatus)
 from .optimizer_milp import BENCHMARK_SEED
@@ -164,6 +164,20 @@ def benchmark(body: BenchmarkRequest,request: Request) -> BenchmarkResponse:
                              results=runs,summary=summaries)
 
 
+@app.post("/ai/feasibility",response_model=FeasibilityResponse)
+def feasibility_api(body: FeasibilityRequest,request: Request) -> FeasibilityResponse:
+    """Ước lượng nhanh bằng LLF số kWh xe mới nhận được từ phần công suất còn dư, kèm 2–3 phương án.
+
+    Không ghi lịch; Backend gọi đồng bộ khi đặt lịch với timeout ngắn, lỗi thì vẫn nhận đơn.
+    """
+    from .feasibility import check_feasibility
+    request.state.cluster_id,request.state.input_version=body.snapshot.cluster_id,body.snapshot.input_version
+    try:
+        return check_feasibility(body)
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from exc
+
+
 @app.post("/ai/forecast",response_model=ForecastResponse)
 def forecast_api(body: ForecastRequest,request: Request) -> ForecastResponse:
     """Trả số lượt dự báo, mô hình thực tế và sai số đã đo."""
@@ -207,5 +221,6 @@ def health() -> dict[str, Any]:
                 large_scenario_time_budget_ms=LARGE_SCENARIO_TIME_BUDGET_MS,
                 small_scenario_request_limit=SMALL_SCENARIO_REQUEST_LIMIT,
                 decompose_threshold=DECOMPOSE_THRESHOLD,
+                feasibility_time_budget_ms=settings.FEASIBILITY_TIME_BUDGET_MS,
                 mpc_block_minutes=settings.MPC_BLOCK_MINUTES,
                 mpc_fine_hours=settings.MPC_FINE_HOURS)

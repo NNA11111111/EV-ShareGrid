@@ -10,14 +10,21 @@ from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import logging
+
 import httpx
 from pydantic import ValidationError
 
-from ai_engine.schemas import OptimizeRequest, OptimizeResponse
+from ai_engine.schemas import FeasibilityResponse, OptimizeRequest, OptimizeResponse
 from backend.db import connect
 
 
+LOG = logging.getLogger(__name__)
 AI_TIMEOUT_SECONDS = 15.0
+# POST /ai/feasibility chạy đồng bộ trong lúc đặt lịch nên chỉ chờ ngắn; quá hạn thì vẫn nhận đơn.
+FEASIBILITY_TIMEOUT_SECONDS = 3.0
+COMMIT_STATUSES = ("CONFIRMED", "CHARGING")
+COMMIT_EPS_KWH = Decimal("0.001")
 DEFAULT_HORIZON_SLOTS = 96
 SLOT_MINUTES = 15
 TERMINAL_REQUEST_STATUSES = ("DONE", "CANCELLED", "NO_SHOW", "FAILED")
@@ -161,6 +168,18 @@ def snapshot_soc_pct(
     return max(0.0, min(100.0, float(soc_now) + gained))
 
 
+def _commitment_fields(row: Mapping[str, Any], status: str, tz: Any) -> dict[str, Any]:
+    """Cam kết kWh chỉ gửi cho AI khi request đang CONFIRMED/CHARGING (EV-N06)."""
+    committed = row.get("committed_kwh")
+    if committed is None or status not in COMMIT_STATUSES:
+        return {"committed_kwh": None, "commit_until": None}
+    until = row.get("commit_until")
+    return {
+        "committed_kwh": float(committed),
+        "commit_until": until.astimezone(tz).isoformat(timespec="seconds") if until is not None else None,
+    }
+
+
 def _build_tariffs(
     cursor: Any,
     cluster_id: int,
@@ -289,6 +308,7 @@ def build_cluster_snapshot(
         SELECT cr.request_id, cr.station_id, cr.arrival_time, cr.departure_time,
                cr.battery_kwh_snapshot, cr.max_kw_snapshot, cr.energy_needed_kwh,
                cr.priority_weight, cr.status, vm.connector_type, cr.soc_now, cr.eta,
+               cr.committed_kwh, cr.commit_until, cr.hourly_rounding,
                COALESCE(delivered.energy_delivered_kwh, 0) AS energy_delivered_kwh,
                active_session.port_id AS locked_port_id
         FROM charging_request cr
@@ -351,6 +371,8 @@ def build_cluster_snapshot(
             "priority_weight": float(row["priority_weight"]),
             "status": status,
             "locked_port_id": int(locked_port) if locked_port is not None else None,
+            **_commitment_fields(row, status, tz),
+            "hourly_rounding": bool(row.get("hourly_rounding") or False),
         })
 
     station_payloads = []
@@ -658,8 +680,35 @@ def save_schedule_version(
             "slot_start": item["slot_start"],
         })
     new_ids = {int(request_id) for request_id in new_request_ids}
+    # Cam kết vừa bị phá (lần trước còn giữ đủ): thông báo khẩn thay cho thông báo đổi lịch thường.
+    promised = {
+        int(item["request_id"]): (_decimal(item["committed_kwh"]), _decimal(item["energy_needed_kwh"]))
+        for item in snapshot["requests"]
+        if item.get("committed_kwh") is not None
+    }
+    urgent: set[int] = set()
+    for request_id, (committed, needed) in promised.items():
+        result = result_by_id.get(request_id)
+        if result is None or result.get("commitment_met") is not False or request_id not in old_requests:
+            continue
+        before = needed - old_shortfall.get(request_id, Decimal(0))
+        if before + COMMIT_EPS_KWH < committed:
+            continue  # Đã báo khẩn ở lượt trước, chưa giữ lại được.
+        urgent.add(request_id)
+        cursor.execute(
+            """
+            INSERT INTO notification (user_id, request_id, type, title, body)
+            VALUES (%s, %s, 'COMMITMENT_BROKEN', %s, %s)
+            """,
+            (
+                old_requests[request_id]["user_id"],
+                request_id,
+                "Khẩn: lịch sạc không giữ đủ điện đã cam kết",
+                str(result.get("explanation") or "Lịch mới cấp ít hơn số kWh đã cam kết khi bạn xác nhận lịch."),
+            ),
+        )
     for request_id, old in old_requests.items():
-        if request_id in new_ids or request_id not in result_by_id:
+        if request_id in new_ids or request_id not in result_by_id or request_id in urgent:
             continue
         new_result = result_by_id[request_id]
         old_signature = _schedule_signature(old_schedule_by_request.get(request_id, []))
@@ -723,6 +772,45 @@ def _call_ai(snapshot: Mapping[str, Any]) -> OptimizeResponse:
     if result.status.value == "ERROR" or result.algorithm is None:
         raise AIUpstreamError(502, "AI Engine returned status ERROR without a usable schedule")
     return result
+
+
+def check_booking_feasibility(
+    cluster_id: int,
+    request_id: int,
+    *,
+    snapshot_time: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Gọi đồng bộ POST /ai/feasibility cho request vừa tạo (EV-N06).
+
+    Dựng snapshot chỉ đọc (không khóa cụm, không tạo job), chờ tối đa
+    FEASIBILITY_TIMEOUT_SECONDS. Mọi lỗi trả None để Backend vẫn nhận đơn.
+    """
+    ai_url = os.getenv("AI_URL", "").strip().rstrip("/")
+    if not ai_url:
+        return None
+    try:
+        connection = connect()
+        try:
+            cursor = connection.cursor()
+            try:
+                snapshot = build_cluster_snapshot(cursor, int(cluster_id), 0, snapshot_time=snapshot_time)
+            finally:
+                cursor.close()
+                connection.rollback()
+        finally:
+            connection.close()
+        response = httpx.post(
+            f"{ai_url}/ai/feasibility",
+            json={"snapshot": snapshot, "request_id": int(request_id)},
+            timeout=FEASIBILITY_TIMEOUT_SECONDS,
+        )
+        if response.status_code != 200:
+            LOG.warning("AI feasibility HTTP %s cho request %s", response.status_code, request_id)
+            return None
+        return FeasibilityResponse.model_validate(response.json()).model_dump(mode="json")
+    except Exception as exc:  # Kiểm tra khả thi chỉ để tham khảo, không được chặn đơn.
+        LOG.warning("Bỏ qua kiểm tra khả thi cho request %s: %s", request_id, type(exc).__name__)
+        return None
 
 
 def trigger_cluster_reoptimize(

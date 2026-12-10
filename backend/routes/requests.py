@@ -22,6 +22,7 @@ try:
     )
     from backend.ai_contract import (
         AIUpstreamError,
+        check_booking_feasibility,
         optimization_horizon,
         pick_request_result,
         snapshot_soc_pct,
@@ -39,6 +40,7 @@ except ModuleNotFoundError:  # Support `python backend/main.py` as well as packa
     )
     from ai_contract import (
         AIUpstreamError,
+        check_booking_feasibility,
         optimization_horizon,
         pick_request_result,
         snapshot_soc_pct,
@@ -60,6 +62,8 @@ class BookingRequestSchema(BaseModel):
     soc_now: float = Field(ge=0, lt=100)
     soc_target: float = Field(gt=0, le=100)
     idempotency_key: str = Field(min_length=1, max_length=100)
+    # Tùy chọn "Làm tròn theo giờ" (EV-N06): khối sạc bắt đầu lúc :00, dài bội số 1 giờ.
+    hourly_rounding: bool = False
 
     @model_validator(mode="after")
     def validate_booking(self):
@@ -286,11 +290,12 @@ def create_booking_request(
                     INSERT INTO charging_request (
                         user_id, vehicle_id, cluster_id, station_id, idempotency_key,
                         arrival_time, departure_time, soc_now, soc_target,
-                        battery_kwh_snapshot, max_kw_snapshot, eta, energy_needed_kwh, status
+                        battery_kwh_snapshot, max_kw_snapshot, eta, energy_needed_kwh, status,
+                        hourly_rounding
                     ) VALUES (
                         %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                         ((%s::numeric - %s::numeric) / 100 * %s::numeric) / %s::numeric,
-                        'PENDING'
+                        'PENDING', %s
                     )
                     RETURNING request_id, cluster_id, energy_needed_kwh
                     """,
@@ -311,6 +316,7 @@ def create_booking_request(
                         soc_now,
                         battery_kwh,
                         eta,
+                        req.hourly_rounding,
                     ),
                 )
                 inserted = cursor.fetchone()
@@ -348,6 +354,9 @@ def create_booking_request(
     finally:
         connection.close()
 
+    # Ước lượng nhanh phần xe mới nhận được từ công suất còn dư và 2–3 phương án khác.
+    # AI lỗi hoặc quá hạn thì feasibility = None, đơn vẫn được nhận.
+    feasibility = check_booking_feasibility(cluster_id, request_id)
     try:
         result = trigger_cluster_reoptimize(
             cluster_id,
@@ -370,6 +379,7 @@ def create_booking_request(
         "request_id": request_id,
         "energy_needed_kwh": float(energy_needed_kwh),
         "status": "accepted",
+        "feasibility": feasibility,
     }
 
 
@@ -420,6 +430,7 @@ def get_request_schedule(
                 """
                 SELECT cr.request_id, cr.status, cr.energy_needed_kwh, cr.shortfall_kwh,
                        cr.soc_now, cr.soc_target, cr.battery_kwh_snapshot, cr.eta,
+                       cr.committed_kwh, cr.commit_until, cr.hourly_rounding,
                        sc.port_id, sc.slot_start, sc.power_kw, sc.version,
                        solver.solver_status, solver.algorithm, solver.solve_ms,
                        solver.explanation, solver.expected_soc, solver.estimated_cost_vnd
@@ -510,6 +521,11 @@ def get_request_schedule(
                 "expected_soc": round(expected_soc, 1) if expected_soc is not None else None,
                 "summary": summary,
                 "slots": slots,
+                "committed_kwh": (float(first["committed_kwh"])
+                                  if first.get("committed_kwh") is not None else None),
+                "commit_until": (first["commit_until"].isoformat()
+                                 if first.get("commit_until") is not None else None),
+                "hourly_rounding": bool(first.get("hourly_rounding") or False),
             }
             for field in ("solver_status", "algorithm", "solve_ms", "explanation"):
                 if first.get(field) is not None:

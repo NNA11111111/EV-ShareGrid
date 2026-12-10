@@ -231,6 +231,8 @@ def install_fake_services(monkeypatch, *, timeout=False):
         lambda: AuthUser(3, "USER", "user1@sharegrid.vn", "Test User"),
     )
     monkeypatch.setenv("AI_URL", "http://ai-engine.test")
+    # Kiểm tra khả thi (EV-N06) có test riêng; ở đây chỉ kiểm luồng tối ưu.
+    monkeypatch.setattr(requests_route, "check_booking_feasibility", lambda *args, **kwargs: None)
 
     calls = []
 

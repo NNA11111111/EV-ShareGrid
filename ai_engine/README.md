@@ -101,6 +101,30 @@ Ngân sách mặc định là `DEFAULT_TIME_BUDGET_MS=10000` cho snapshot dướ
 
 Benchmark nhận một trong hai nguồn dữ liệu: snapshot inline hoặc scenario_id tương ứng với `ai_engine/data/scenarios/<id>.json`. Ví dụ demo đã có sẵn. Các lượt chạy tuần tự trên cùng snapshot và cùng seed. Bảng `summary` có KPI trung bình, số lần vượt trần lớn nhất, thời gian trung bình và độ lệch chuẩn tổng thể. `kpi.interruptions` đếm số lần bật lại sau khi ngừng sạc, bằng 0 ở lịch hợp lệ. Trường này có thể là `null` khi thiếu phép đo. `actual_algorithms` cho biết nếu MILP đã rơi về LLF. ASAP được phép vượt giới hạn trạm và cụm để đo tác dụng của điều phối. Danh mục `Algorithm` chỉ gồm thuật toán chạy được thật (`MILP_MPC`, `LP_MPC`, `MASTER_LP`, `LLF`, `FCFS`, `EDF`, `EQUAL_SHARE`, `ASAP`), khớp với `GET /health`; tên lạ bị từ chối bằng HTTP 422. NSGA-II và CP-SAT nằm ngoài phạm vi prototype.
 
+### Cam kết kWh, kiểm tra khả thi, làm tròn theo giờ (EV-N06)
+
+**Cam kết kWh.** Khi người dùng xác nhận lịch (CONFIRMED), Backend ghi `committed_kwh` = số kWh lịch đang cấp cho cả phiên và `commit_until` = giờ rời. Snapshot gửi hai trường này cho request CONFIRMED/CHARGING. Chỉ cam kết số kWh: solver vẫn được dời giờ và cổng. Cam kết hết hiệu lực khi tới giờ rời hoặc `commit_until`, khi NO_SHOW, hoặc khi người dùng sửa giờ/SOC (trigger DB xóa hai trường).
+
+- `MILP_MPC`, `LP_MPC`, `MASTER_LP` (cả Master LP lẫn bài toán con trạm): ràng buộc cứng `cấp ≥ cam kết còn lại`. Validator chế độ strict loại nghiệm phá cam kết cứng.
+- Cổng khóa hỏng, trạm có cổng cùng đầu nối đang MAINTENANCE/OFFLINE, hoặc xe không còn đủ slot về mặt vật lý: cam kết hạ thành phạt rất nặng (tầng tối ưu đầu tiên; ở bài toán con một tầng thì hệ số lớn hơn mọi priority).
+- Không lịch nào giữ đủ mọi cam kết cứng: trả LLF với `fallback_reason = COMMITMENT_INFEASIBLE`.
+- LLF không bảo đảm cứng được: xe còn thiếu so với cam kết đứng đầu thứ tự mỗi slot; lượt thường phá cam kết của xe nào thì chạy lại, giữ chỗ cổng cho đúng những xe đó.
+- Mỗi `request_results[]` có `committed_kwh` và `commitment_met`; `kpi.commitment_breaches` đếm số xe không giữ được. Backend gửi thông báo khẩn `COMMITMENT_BROKEN` khi một cam kết vừa bị phá (lượt trước còn giữ đủ).
+
+**Kiểm tra khả thi: `POST /ai/feasibility`.** Body `{snapshot, request_id, max_alternatives ≤ 3}`. LLF xếp các xe hiện có, rồi đặt xe mới vào phần trần trạm/cụm và cổng còn trống, nên xe mới không lấy điện của xe đã đặt. Trả `status` (FULL/PARTIAL/NONE), ước lượng cho đúng yêu cầu và tối đa 3 phương án nạp được nhiều hơn khi chưa đủ: dời giờ ±1–2 giờ, ở lại thêm 1–2 giờ, trạm khác cùng cụm và đầu nối. Backend gọi đồng bộ khi đặt lịch với timeout 3 s (`FEASIBILITY_TIME_BUDGET_MS=1500` cho LLF); AI lỗi thì `feasibility = null` và đơn vẫn được nhận.
+
+**Làm tròn theo giờ** (`hourly_rounding`, mặc định tắt): khối bắt đầu lúc :00, số slot sạc L thỏa L = 4q − e với e ∈ {0, 1}, tức sạc xong xe giữ cổng tối đa 1 slot (15 phút) trong giới hạn 15–20 phút đã chốt. MILP ràng buộc cứng và chặn xe khác dùng cổng trong slot giữ đó. LLF chỉ bắt đầu lúc :00 rồi kéo dài khối ở công suất sàn khi còn chỗ; không được thì Validator ghi vào `rounding_misses` và lời giải thích nói rõ.
+
+**Số đo chẩn đoán** (i5-13420H, Python 3.13, kịch bản tổng hợp seed 42: 6 trạm, trần trạm 30 kW, trần cụm 108 kW, giá TOU; khoảng 30% xe được xác nhận với cam kết = phần lịch đang cấp; **dữ liệu mô phỏng, không phải benchmark**):
+
+| Đo | Kết quả |
+|---|---|
+| `/ai/feasibility`, 100 / 500 / 1.000 request (5 lượt) | trung vị 18 / 47 / 243 ms |
+| Đường mặc định 100 request, không / có cam kết | thiếu 75,75 / 116,32 kWh; 0 phá cam kết; 0 vượt trần; 0 gián đoạn |
+| Đường mặc định 300 request (MASTER_LP), không / có cam kết | thiếu 2.134,93 kWh ở cả hai; 0 phá cam kết |
+
+Ở 100 request, cam kết lấy từ chính lịch không cam kết (thiếu 75,75 kWh), nên vẫn có lịch giữ đủ cam kết mà thiếu bằng mức đó. Solver chỉ đạt 116,32 kWh vì LLF khởi đầu phải giữ chỗ cổng (thiếu 127,93 kWh so với 85,52 kWh khi không giữ) và SCIP không hội tụ trong ngân sách 10 s. Cần warm-start từ lịch cũ (Backend gửi cả phần tương lai của lịch đang hiệu lực) để thu hẹp khoảng này.
+
 ### Số đo trên dữ liệu scenario đã commit
 
 Các bảng dưới đây đo phiên bản trước EV-N04 (LLF chưa xét giá) và sẽ được đo lại ở EV-N07. Kết quả ngày 20/11/2026 lấy từ [benchmark_real.json](benchmark_real.json), đo với seed 42 trên CSV tại `14cec6f`. JSON lưu SHA-256 của từng CSV. Chạy lại từ thư mục gốc:

@@ -34,6 +34,7 @@ class _ScheduleResultScreenState extends State<ScheduleResultScreen> {
   String? _error;
   String? _actionError;
   String? _confirmedStatus;
+  Map<String, dynamic>? _confirmedCommit;
   int? _latestRequestId;
 
   int? get _requestId {
@@ -204,7 +205,10 @@ class _ScheduleResultScreenState extends State<ScheduleResultScreen> {
       if (confirm) {
         final result = await _api.confirmRequest(id);
         if (!mounted) return;
-        setState(() => _confirmedStatus = result['status'] as String?);
+        setState(() {
+          _confirmedStatus = result['status'] as String?;
+          _confirmedCommit = result;
+        });
       } else {
         await _api.cancelRequest(id);
       }
@@ -447,6 +451,13 @@ class _ScheduleResultScreenState extends State<ScheduleResultScreen> {
               ],
             ),
           ),
+          ?_commitmentCard(status),
+          if (summary['feasibility'] is Map)
+            FeasibilityCard(
+              feasibility: Map<String, dynamic>.from(
+                summary['feasibility'] as Map,
+              ),
+            ),
           if ((summary['explanation'] ?? _data['explanation']) is String)
             AppCard(
               child: Column(
@@ -463,6 +474,44 @@ class _ScheduleResultScreenState extends State<ScheduleResultScreen> {
             ),
         ],
       ],
+    );
+  }
+
+  /// Cam kết kWh (EV-N06): có sau khi xác nhận, gợi ý xác nhận khi lịch đang SCHEDULED.
+  Widget? _commitmentCard(String? status) {
+    final source = _confirmedCommit ?? _data;
+    final committed = (source['committed_kwh'] as num?)?.toDouble();
+    final until = DateTime.tryParse(source['commit_until']?.toString() ?? '');
+    final rounding = _data['hourly_rounding'] == true;
+    if (committed == null && status != 'SCHEDULED' && !rounding) return null;
+    final lines = <String>[
+      if (committed != null)
+        'Đã cam kết ${_fmtNumber(committed)} kWh'
+            '${until == null ? '' : ' tới ${formatVietnamTime(until)}'}. '
+            'Hệ thống có thể dời giờ hoặc cổng nhưng giữ đủ số kWh này; '
+            'nếu cổng/trạm gặp sự cố bạn sẽ nhận thông báo khẩn.'
+      else if (status == 'SCHEDULED')
+        'Xác nhận lịch để được cam kết số kWh trong lịch này.',
+      if (rounding)
+        'Làm tròn theo giờ: khối sạc bắt đầu lúc :00, dài tròn giờ; '
+            'sạc xong vui lòng rời cổng trong 15 phút.',
+    ];
+    return AppCard(
+      color: AppColors.sky100,
+      borderColor: null,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          BoldText(
+            committed != null ? 'Cam kết điện năng' : 'Cam kết khi xác nhận',
+            size: 14,
+            color: AppColors.skyInk,
+          ),
+          const Gap(6),
+          for (final line in lines)
+            MutedText(line, size: 13, color: AppColors.skyInk),
+        ],
+      ),
     );
   }
 
@@ -674,6 +723,109 @@ class _SlotLine extends StatelessWidget {
               MutedText('${energyKwh.toStringAsFixed(2)} kWh', size: 11),
             ],
           ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Kết quả kiểm tra khả thi khi đặt lịch (POST /ai/feasibility qua Backend).
+class FeasibilityCard extends StatelessWidget {
+  const FeasibilityCard({super.key, required this.feasibility});
+
+  final Map<String, dynamic> feasibility;
+
+  static const _kinds = {
+    'SHIFT_TIME': 'Dời giờ',
+    'EXTEND_DEPARTURE': 'Ở lại lâu hơn',
+    'OTHER_STATION': 'Trạm khác cùng cụm',
+  };
+
+  static String _kwh(Object? value) {
+    final number = (value as num?)?.toDouble() ?? 0;
+    return number.toStringAsFixed(number % 1 == 0 ? 0 : 2);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final status = feasibility['status']?.toString();
+    final requested = feasibility['requested'] is Map
+        ? Map<String, dynamic>.from(feasibility['requested'] as Map)
+        : const <String, dynamic>{};
+    final alternatives = (feasibility['alternatives'] as List? ?? const [])
+        .whereType<Map>()
+        .map(Map<String, dynamic>.from)
+        .toList();
+    final (label, bg, fg) = switch (status) {
+      'FULL' => ('Đủ điện', AppColors.successBg, AppColors.success),
+      'PARTIAL' => ('Thiếu một phần', AppColors.warningBg, AppColors.warning),
+      _ => ('Không còn chỗ', AppColors.redBg, AppColors.red),
+    };
+    return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Expanded(
+                child: BoldText('Kiểm tra khả thi khi đặt', size: 14),
+              ),
+              Pill(label, bg: bg, fg: fg, radius: 6, size: 11),
+            ],
+          ),
+          const Gap(6),
+          MutedText(
+            'Ước lượng nhanh bằng phần công suất còn dư: '
+            '${_kwh(requested['expected_kwh'])}/${_kwh(feasibility['energy_needed_kwh'])} kWh. '
+            'Lịch chính thức ở trên.',
+            size: 12,
+          ),
+          if (requested['explanation'] is String) ...[
+            const Gap(4),
+            Text(
+              requested['explanation'] as String,
+              style: AppFonts.body(size: 13, color: AppColors.body),
+            ),
+          ],
+          if (alternatives.isNotEmpty) ...[
+            const Gap(10),
+            const BoldText('Phương án khác', size: 13),
+            const Gap(6),
+            for (final option in alternatives)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Pill(
+                      _kinds[option['kind']] ?? option['kind'].toString(),
+                      radius: 6,
+                      size: 11,
+                    ),
+                    const Gap(8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          BoldText(
+                            '${_kwh(option['expected_kwh'])} kWh dự kiến',
+                            size: 13,
+                          ),
+                          MutedText(
+                            option['explanation']?.toString() ?? '',
+                            size: 12,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            const MutedText(
+              'Muốn đổi theo phương án: hủy yêu cầu này rồi đặt lại.',
+              size: 12,
+            ),
+          ],
         ],
       ),
     );
