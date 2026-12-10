@@ -38,6 +38,14 @@ DEFAULT_TIME_BUDGET_MS = positive("DEFAULT_TIME_BUDGET_MS", 10000)
 LARGE_SCENARIO_TIME_BUDGET_MS = positive("LARGE_SCENARIO_TIME_BUDGET_MS", 2000)
 SMALL_SCENARIO_REQUEST_LIMIT = 300
 DECOMPOSE_THRESHOLD = positive("DECOMPOSE_THRESHOLD", 250)
+# Gộp thời gian theo MPC trong MILP: giữ slot 15 phút trong MPC_FINE_HOURS giờ đầu,
+# phần sau gộp thành khối MPC_BLOCK_MINUTES phút (15 = không gộp). Lịch trả về vẫn theo slot 15 phút.
+MPC_BLOCK_MINUTES = int(os.getenv("MPC_BLOCK_MINUTES", "15"))
+if MPC_BLOCK_MINUTES not in (15, 30, 60):
+    raise ValueError("MPC_BLOCK_MINUTES phải là 15, 30 hoặc 60")
+MPC_FINE_HOURS = float(os.getenv("MPC_FINE_HOURS", "2"))
+if MPC_FINE_HOURS < 0 or MPC_FINE_HOURS * 4 != int(MPC_FINE_HOURS * 4):
+    raise ValueError("MPC_FINE_HOURS phải không âm và là bội số của 0,25 giờ")
 LOG_LEVEL = os.getenv("LOG_LEVEL", "info").lower()
 if LOG_LEVEL not in {"critical", "error", "warning", "info", "debug", "trace"}:
     raise ValueError("LOG_LEVEL không hợp lệ")

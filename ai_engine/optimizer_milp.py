@@ -10,6 +10,7 @@ from dataclasses import replace
 from threading import Timer
 from time import perf_counter
 
+from . import settings
 from .baselines import solve_llf
 from .normalizer import NormProblem, Solution
 from .schemas import Algorithm, FallbackReason, SolverStatus
@@ -28,17 +29,35 @@ def _stop(best: Solution, reason: FallbackReason) -> Solution:
 
 
 def _solve_stage(model, stage_ms: int, lp: bool) -> int:
+    """Giải một tầng trong stage_ms; hết giờ mà chưa có nghiệm luôn trả NOT_SOLVED."""
     model.SetTimeLimit(stage_ms)
     if lp or sys.platform != "win32":
         return model.Solve()
     # SCIP's CPU clock advances differently from elapsed time on Windows.
-    timeout = Timer(stage_ms / 1000, model.InterruptSolve)
+    fired = []
+
+    def interrupt() -> None:
+        fired.append(True)
+        model.InterruptSolve()
+
+    timeout = Timer(stage_ms / 1000, interrupt)
     timeout.start()
     try:
-        return model.Solve()
+        status = model.Solve()
     finally:
         timeout.cancel()
         timeout.join()
+    # Trên Windows, ngắt bằng đồng hồ khi SCIP chưa có nghiệm (thường vẫn đang presolve)
+    # được OR-Tools báo ABNORMAL; về bản chất đây là hết ngân sách thời gian.
+    if fired and status == model.ABNORMAL:
+        return model.NOT_SOLVED
+    return status
+
+
+def time_groups(p: NormProblem) -> tuple[int, int]:
+    """Trả (số slot mỗi khối gộp, slot bắt đầu gộp) theo cấu hình MPC."""
+    k = settings.MPC_BLOCK_MINUTES // 15
+    return k, p.first_mutable_slot + round(settings.MPC_FINE_HOURS * 4)
 
 
 def _optimize(p: NormProblem, prefer_lp: bool) -> Solution:
@@ -78,6 +97,13 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float]) 
                     lp=False
                     break
                 occupied.update(times)
+    block, coarse_from = time_groups(p)
+    aggregated = block > 1 and coarse_from < p.T
+
+    def group(t: int) -> int:
+        """Slot đại diện: giữ nguyên slot 15 phút ở phần đầu, gộp khối phía sau."""
+        return t if not aggregated or t < coarse_from else coarse_from + (t - coarse_from) // block * block
+
     m = pywraplp.Solver.CreateSolver("GLOP" if lp else "SCIP")
     if m is None:
         raise RuntimeError("Thiếu backend OR-Tools")
@@ -89,6 +115,8 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float]) 
             parameters += "\ntiming/clocktype = 1"
         m.SetSolverSpecificParametersAsString(parameters)
     ps, xs, gaps, floors = {}, {}, {}, {}
+    # Biến dùng chung cho mọi slot 15 phút trong cùng khối gộp: (rid, pid, slot đại diện).
+    shared: dict[tuple[str, str, int], tuple] = {}
     ports, stations, grid = defaultdict(list),defaultdict(list),defaultdict(list)
     peak = m.NumVar(0,p.grid_limit_kw,"")
     costs, penalties, hints = [], [], []
@@ -117,27 +145,41 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float]) 
                 hi=min(r.vehicle_max_kw,port.max_power_kw)
                 if is_leq(hi, 0, EPS_KW):
                     continue
-                v=ps[k]=m.NumVar(0,hi,"")
-                # m.Add overloads these operators to create exact symbolic MILP constraints.
-                # EPS_KW is for checks on concrete floating-point solver results, never to relax caps.
-                if k in fixed:
-                    m.Add(v==fixed[k])
-                if not lp:
-                    x=xs[k]=m.BoolVar("")
-                    m.Add(x<=y)
-                    ports[pid,t].append(x)
-                    on_by_slot[t].append(x)
-                    m.Add(v<=hi*x)
-                    if port.control_type=="ON_OFF_SWITCH":
-                        m.Add(v==port.max_power_kw*x)
-                    else:
-                        # Nếu sàn đầu vào là 0, biến bật vẫn phải có công suất
-                        # dương vượt dung sai của validator.
-                        minimum = minimum_active_power(port.min_power_kw, min(hi, fixed.get(k, hi)))
-                        m.Add(v>=minimum*x)
-                    hints.extend([(x,int(k in seed.power)),(v,seed.power.get(k,0))])
-                    if k in seed.power:
-                        seed_slots.add(t)
+                g = group(t)
+                if (rid, pid, g) in shared:
+                    # Slot thuộc khối gộp đã có biến: cùng công suất và trạng thái bật cả khối.
+                    v, x = shared[rid, pid, g]
+                    ps[k] = v
+                    if not lp:
+                        xs[k] = x
+                        ports[pid,t].append(x)
+                        on_by_slot[t].append(x)
+                        if k in seed.power:
+                            seed_slots.add(t)
+                else:
+                    v=ps[k]=m.NumVar(0,hi,"")
+                    x = None
+                    # m.Add overloads these operators to create exact symbolic MILP constraints.
+                    # EPS_KW is for checks on concrete floating-point solver results, never to relax caps.
+                    if k in fixed:
+                        m.Add(v==fixed[k])
+                    if not lp:
+                        x=xs[k]=m.BoolVar("")
+                        m.Add(x<=y)
+                        ports[pid,t].append(x)
+                        on_by_slot[t].append(x)
+                        m.Add(v<=hi*x)
+                        if port.control_type=="ON_OFF_SWITCH":
+                            m.Add(v==port.max_power_kw*x)
+                        else:
+                            # Nếu sàn đầu vào là 0, biến bật vẫn phải có công suất
+                            # dương vượt dung sai của validator.
+                            minimum = minimum_active_power(port.min_power_kw, min(hi, fixed.get(k, hi)))
+                            m.Add(v>=minimum*x)
+                        hints.extend([(x,int(k in seed.power)),(v,seed.power.get(k,0))])
+                        if k in seed.power:
+                            seed_slots.add(t)
+                    shared[rid, pid, g] = (v, x)
                 grid[t].append(v)
                 stations[r.station_id,t].append(v)
                 energy.append(v*p.dt)
@@ -153,6 +195,8 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float]) 
             previous_on = p.prior_on_slot.get(rid)
             starts = []
             for t, indicators in on_by_slot.items():
+                if aggregated and t - 1 in on_by_slot and group(t - 1) == group(t):
+                    continue  # Cùng khối gộp với slot trước nên không thể bắt đầu ở đây.
                 start = m.BoolVar("")
                 before = 1 if t - 1 == previous_on else m.Sum(on_by_slot.get(t - 1, ()))
                 on = m.Sum(indicators)
@@ -214,6 +258,9 @@ def _optimize_timed(p: NormProblem, prefer_lp: bool, timings: dict[str, float]) 
             continue
         if status not in (m.OPTIMAL,m.FEASIBLE):
             LOG.info("Tầng %d: OR-Tools status=%s", i, status)
+            if aggregated and status == m.INFEASIBLE:
+                # Lưới gộp không biểu diễn được lịch tốt bằng nghiệm LLF ban đầu.
+                return _stop(best, FallbackReason.SEED_NOT_IMPROVED)
             return _stop(best, FallbackReason.SOLVER_ERROR)
         sol=Solution({}, {},SolverStatus.FEASIBLE,Algorithm.LP_MPC if lp else Algorithm.MILP_MPC,
                      {rid:snap(max(0,g.solution_value())) for rid,g in gaps.items()})
