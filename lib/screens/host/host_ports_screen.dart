@@ -6,6 +6,7 @@ import '../../widgets/common.dart';
 import '../../widgets/portal_data.dart';
 import '../../widgets/web_shell.dart';
 import '../admin/admin_common.dart';
+import 'service_status_dialog.dart';
 
 class HostPortsScreen extends StatefulWidget {
   const HostPortsScreen({super.key, this.stationId, this.client});
@@ -47,11 +48,38 @@ class _HostPortsScreenState extends PortalRowsState<HostPortsScreen> {
     );
   }
 
-  Future<void> _change(PortalRow port, String status) => perform(
-    () => _api.changeHostPortStatus((port['port_id'] as num).toInt(), status),
-    (result) =>
-        'Cổng ${port['port_code']} · ${result['status']} · ${optimizationLabel(result)}',
-  );
+  Future<void> _change(PortalRow port, String status) async {
+    final code = '${port['port_code']}';
+    final confirmed = await showDialog<ServiceChange>(
+      context: context,
+      builder: (context) => ServiceStatusDialog(
+        title: switch (status) {
+          'ACTIVE' => 'Bật lại cổng $code?',
+          'MAINTENANCE' => 'Đưa cổng $code vào bảo trì?',
+          _ => 'Ngừng cổng $code?',
+        },
+        message: status == 'ACTIVE'
+            ? 'Cổng sẽ nhận xe trở lại. Thao tác này tối ưu lại lịch của '
+                  'cả cụm và có thể đổi lịch của người dùng khác.'
+            : 'Lịch tương lai trên cổng này được chuyển sang cổng khác nếu '
+                  'còn; nếu không, người dùng bị thiếu điện sẽ được báo. '
+                  'Thao tác này tối ưu lại lịch của cả cụm.',
+        askBackIn: status != 'ACTIVE',
+      ),
+    );
+    if (!mounted || confirmed == null) return;
+    final backIn = confirmed.backIn;
+    await perform(
+      () => _api.changeHostPortStatus(
+        (port['port_id'] as num).toInt(),
+        status,
+        expectedBackAt: backIn == null ? null : DateTime.now().add(backIn),
+      ),
+      (result) =>
+          'Cổng $code · ${portStatusLabel('${result['status']}')} · '
+          '${optimizationLabel(result)}',
+    );
+  }
 
   @override
   Widget build(BuildContext context) => WebShell(
@@ -111,7 +139,7 @@ class _HostPortsScreenState extends PortalRowsState<HostPortsScreen> {
             ),
             const Gap(12),
             const MutedText(
-              'API hiện hỗ trợ chuyển cổng sang bảo trì hoặc ngừng hoạt động.',
+              'Đổi trạng thái cổng sẽ tối ưu lại lịch của cả cụm.',
             ),
             if (ports.isEmpty) const MutedText('Trạm chưa có cổng.'),
             for (final port in ports)
@@ -122,14 +150,25 @@ class _HostPortsScreenState extends PortalRowsState<HostPortsScreen> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       BoldText(
-                        '${port['port_code']} · ${port['connector_type']} · ${port['status']}',
+                        '${port['port_code']} · ${port['connector_type']} · '
+                        '${portStatusLabel('${port['status']}')}',
                       ),
                       MutedText(
                         '${port['min_power_kw']}–${port['max_power_kw']} kW',
                       ),
+                      if (expectedBackLabel(port['expected_back_at'])
+                          case final eta?)
+                        MutedText(eta),
                       Wrap(
                         spacing: 8,
                         children: [
+                          if (port['status'] != 'ACTIVE')
+                            TextButton(
+                              onPressed: working
+                                  ? null
+                                  : () => _change(port, 'ACTIVE'),
+                              child: const Text('Bật lại cổng'),
+                            ),
                           if (port['status'] != 'MAINTENANCE')
                             TextButton(
                               onPressed: working

@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../data/api.dart';
+import '../../data/charging_time.dart';
+import '../../data/notification_feed.dart';
 import '../../theme.dart';
 import '../../widgets/api_content.dart';
 import '../../widgets/charts.dart';
@@ -24,6 +26,25 @@ class _HomeScreenState extends State<HomeScreen> {
   late var _requests = _api.role == 'USER'
       ? _api.getMyRequests(limit: 1)
       : null;
+  // Unread badge on the bell, live while Home is visible.
+  late final _inbox = NotificationFeed(_api)..start();
+  late final _lifecycle = AppLifecycleListener(
+    onHide: _inbox.stop,
+    onShow: _inbox.start,
+  );
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycle;
+  }
+
+  @override
+  void dispose() {
+    _lifecycle.dispose();
+    _inbox.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -48,10 +69,19 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
             ),
-            CircleIconButton(
-              AppIcons.bell,
-              tooltip: 'Thông báo',
-              onTap: () => context.go('/notifications'),
+            ListenableBuilder(
+              listenable: _inbox,
+              builder: (context, _) {
+                final unread = _inbox.unreadCount;
+                return CircleIconButton(
+                  AppIcons.bell,
+                  badge: unread > 0,
+                  tooltip: unread > 0
+                      ? 'Thông báo ($unread chưa đọc)'
+                      : 'Thông báo',
+                  onTap: () => context.go('/notifications'),
+                );
+              },
             ),
           ],
         ),
@@ -78,7 +108,7 @@ class _HomeScreenState extends State<HomeScreen> {
           future: _tariffs,
           builder: (context, snapshot) {
             final tariffs = snapshot.data;
-            final nowHour = DateTime.now().hour;
+            final nowHour = vietnamWallTime(DateTime.now()).hour;
             return AppCard(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -125,27 +155,29 @@ class _HomeScreenState extends State<HomeScreen> {
                   const Gap(10),
                   TariffStrip(highlightHour: nowHour, tariffs: tariffs),
                   const Gap(10),
-                  Wrap(
-                    spacing: 16,
-                    runSpacing: 6,
-                    children: const [
-                      _TariffLegend(
-                        color: AppColors.offPeak,
-                        label: 'Thấp điểm',
-                        price: '1.620 đ/kWh',
-                      ),
-                      _TariffLegend(
-                        color: AppColors.normal,
-                        label: 'Bình thường',
-                        price: '2.700 đ/kWh',
-                      ),
-                      _TariffLegend(
-                        color: AppColors.peak,
-                        label: 'Cao điểm',
-                        price: '4.212 đ/kWh',
-                      ),
-                    ],
-                  ),
+                  if (snapshot.hasError)
+                    const MutedText(
+                      'Chưa tải được biểu giá từ máy chủ.',
+                      size: 12,
+                    )
+                  else if (tariffs != null)
+                    Wrap(
+                      spacing: 16,
+                      runSpacing: 6,
+                      children: [
+                        for (final (tier, color, label) in const [
+                          ('OFF_PEAK', AppColors.offPeak, 'Thấp điểm'),
+                          ('NORMAL', AppColors.normal, 'Bình thường'),
+                          ('PEAK', AppColors.peak, 'Cao điểm'),
+                        ])
+                          if (_tierPrice(tariffs, tier) case final price?)
+                            _TariffLegend(
+                              color: color,
+                              label: label,
+                              price: price,
+                            ),
+                      ],
+                    ),
                 ],
               ),
             );
@@ -275,6 +307,20 @@ class _HomeScreenState extends State<HomeScreen> {
       ],
     );
   }
+}
+
+/// Price label for one tier of `GET /tariffs`, or null when the tier is absent.
+String? _tierPrice(List<Map<String, dynamic>> rows, String tier) {
+  final prices = {
+    for (final row in rows)
+      if (row['tariff_tier']?.toString().toUpperCase() == tier)
+        if (row['vnd_per_kwh'] case final num price) price.round(),
+  }.toList()..sort();
+  if (prices.isEmpty) return null;
+  final range = prices.length == 1
+      ? vnInt(prices.first)
+      : '${vnInt(prices.first)}–${vnInt(prices.last)}';
+  return '$range đ/kWh';
 }
 
 class _TariffLegend extends StatelessWidget {

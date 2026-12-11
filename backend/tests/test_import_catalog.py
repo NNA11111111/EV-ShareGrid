@@ -4,6 +4,13 @@ import pytest
 from scripts import import_catalog
 
 
+@pytest.fixture(autouse=True)
+def _skip_demo_seed(monkeypatch):
+    """Cursor giả chỉ trả lời truy vấn của seed khảo sát; DEMO_SEED được kiểm trên DB thật
+    (backend/tests/test_seed_constraints.py)."""
+    monkeypatch.setattr(import_catalog, "seed_demo_catalog", lambda *_args, **_kwargs: None)
+
+
 class FakeCursor:
     def __init__(self, fail_on=None):
         self.statements = []

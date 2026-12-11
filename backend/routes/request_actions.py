@@ -7,7 +7,9 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 
-from backend.ai_contract import AIUpstreamError, trigger_cluster_reoptimize
+from backend import commitment, walkin
+from backend.errors import api_error
+from backend.jobs import enqueue_optimization, queued_fields
 from backend.auth import AuthUser, require_roles
 from backend.db import connect, dict_cursor
 
@@ -20,7 +22,7 @@ def _row_value(row, key: str, index: int):
 
 
 def _not_found():
-    raise HTTPException(status_code=404, detail="Charging request not found")
+    raise api_error(404, "REQUEST_NOT_FOUND", "Không tìm thấy yêu cầu sạc.")
 
 
 @router.post("/{request_id}/confirm")
@@ -31,7 +33,7 @@ def confirm_request(
     try:
         connection = connect()
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Request database is unavailable") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không truy cập được dữ liệu yêu cầu sạc. Vui lòng thử lại sau.") from exc
     try:
         with connection:
             with dict_cursor(connection) as cursor:
@@ -44,38 +46,18 @@ def confirm_request(
                     _not_found()
                 status = _row_value(row, "status", 0)
                 if status not in {"SCHEDULED", "CONFIRMED"}:
-                    raise HTTPException(status_code=409, detail=f"Request cannot be confirmed from status {status}")
+                    raise api_error(409, "INVALID_REQUEST_STATUS", f"Không thể xác nhận yêu cầu ở trạng thái {status}.",
+                                    {"status": status})
                 # Cam kết kWh (EV-N06): số kWh lịch hiện tại cấp được cho cả phiên, tới giờ rời.
                 # Xác nhận lại không đổi cam kết đang có.
-                cursor.execute(
-                    """
-                    UPDATE charging_request
-                    SET committed_kwh = CASE WHEN status = 'CONFIRMED' AND committed_kwh IS NOT NULL
-                                             THEN committed_kwh
-                                             ELSE GREATEST(0, energy_needed_kwh - COALESCE(shortfall_kwh, 0)) END,
-                        commit_until = CASE WHEN status = 'CONFIRMED' AND commit_until IS NOT NULL
-                                            THEN commit_until ELSE departure_time END,
-                        status = 'CONFIRMED'
-                    WHERE request_id = %s AND user_id = %s
-                    RETURNING committed_kwh, commit_until
-                    """,
-                    (request_id, user.user_id),
-                )
-                promise = cursor.fetchone()
+                promised = commitment.confirm(cursor, request_id, user.user_id)
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Could not confirm charging request") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không xác nhận được yêu cầu sạc.") from exc
     finally:
         connection.close()
-    committed = _row_value(promise, "committed_kwh", 0) if promise is not None else None
-    until = _row_value(promise, "commit_until", 1) if promise is not None else None
-    return {
-        "request_id": request_id,
-        "status": "CONFIRMED",
-        "committed_kwh": float(committed) if committed is not None else None,
-        "commit_until": until.isoformat() if until is not None else None,
-    }
+    return {"request_id": request_id, "status": "CONFIRMED", **promised}
 
 
 @router.post("/{request_id}/cancel")
@@ -86,13 +68,14 @@ def cancel_request(
     try:
         connection = connect()
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Request database is unavailable") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không truy cập được dữ liệu yêu cầu sạc. Vui lòng thử lại sau.") from exc
     cluster_id = None
     try:
         with connection:
             with dict_cursor(connection) as cursor:
                 cursor.execute(
-                    "SELECT cluster_id, status FROM charging_request WHERE request_id = %s AND user_id = %s FOR UPDATE",
+                    "SELECT cluster_id, status, station_id, CURRENT_TIMESTAMP AS now FROM charging_request "
+                    "WHERE request_id = %s AND user_id = %s FOR UPDATE",
                     (request_id, user.user_id),
                 )
                 row = cursor.fetchone()
@@ -101,7 +84,8 @@ def cancel_request(
                 cluster_id = int(_row_value(row, "cluster_id", 0))
                 status = _row_value(row, "status", 1)
                 if status not in {"PENDING", "SCHEDULED", "CONFIRMED"}:
-                    raise HTTPException(status_code=409, detail=f"Request cannot be cancelled from status {status}")
+                    raise api_error(409, "INVALID_REQUEST_STATUS", f"Không thể hủy yêu cầu ở trạng thái {status}.",
+                                    {"status": status})
                 cursor.execute(
                     "UPDATE charging_request SET status = 'CANCELLED' WHERE request_id = %s AND user_id = %s",
                     (request_id, user.user_id),
@@ -110,18 +94,18 @@ def cancel_request(
                     "UPDATE schedule SET is_active = FALSE WHERE request_id = %s AND is_active = TRUE AND slot_start >= CURRENT_TIMESTAMP",
                     (request_id,),
                 )
+                # Cùng transaction với việc hủy: cụm vào hàng đợi, worker xếp lại phần còn lại.
+                job_id = enqueue_optimization(cursor, cluster_id, "USER_CANCEL", request_ids=[request_id])
+                # Cổng có thể vừa rảnh (kể cả cổng walk-in này đang giữ): người chờ kế tiếp được giữ cổng.
+                walkin.promote(cursor, int(_row_value(row, "station_id", 2)), at=_row_value(row, "now", 3))
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Could not cancel charging request") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không hủy được yêu cầu sạc.") from exc
     finally:
         connection.close()
 
-    try:
-        result = trigger_cluster_reoptimize(cluster_id, trigger_type="USER_CANCEL")
-    except AIUpstreamError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-    return {"request_id": request_id, "status": "CANCELLED", "optimization_status": result.status.value}
+    return {"request_id": request_id, "status": "CANCELLED", **queued_fields(job_id)}
 
 
 @router.post("/{request_id}/checkin")
@@ -132,7 +116,7 @@ def checkin_request(
     try:
         connection = connect()
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Request database is unavailable") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không truy cập được dữ liệu yêu cầu sạc. Vui lòng thử lại sau.") from exc
     session_id = None
     cluster_id = None
     is_late = False
@@ -159,18 +143,19 @@ def checkin_request(
                 soc_now = _row_value(row, "soc_now", 4)
                 checked_at = _row_value(row, "checked_at", 5)
                 if status not in {"SCHEDULED", "CONFIRMED"}:
-                    raise HTTPException(status_code=409, detail=f"Request cannot check in from status {status}")
+                    raise api_error(409, "INVALID_REQUEST_STATUS", f"Không thể check-in yêu cầu ở trạng thái {status}.",
+                                    {"status": status})
                 if checked_at < arrival_time:
-                    raise HTTPException(status_code=409, detail="Check-in is only allowed at or after arrival_time")
+                    raise api_error(409, "CHECKIN_TOO_EARLY", "Chỉ được check-in từ giờ đến đã đặt.")
                 if checked_at >= departure_time:
-                    raise HTTPException(status_code=409, detail="The request departure time has passed")
+                    raise api_error(409, "DEPARTURE_PASSED", "Đã quá giờ rời của yêu cầu.")
 
                 cursor.execute(
                     "SELECT session_id FROM charging_session WHERE request_id = %s AND status = 'IN_PROGRESS' AND end_time IS NULL FOR UPDATE",
                     (request_id,),
                 )
                 if cursor.fetchone() is not None:
-                    raise HTTPException(status_code=409, detail="An active charging session already exists")
+                    raise api_error(409, "SESSION_ALREADY_ACTIVE", "Yêu cầu đã có phiên sạc đang chạy.")
                 cursor.execute(
                     """
                     SELECT port_id FROM schedule
@@ -183,7 +168,7 @@ def checkin_request(
                 )
                 schedule = cursor.fetchone()
                 if schedule is None:
-                    raise HTTPException(status_code=409, detail="No active charging slot is available for check-in")
+                    raise api_error(409, "NO_ACTIVE_SLOT", "Chưa có slot sạc nào được xếp cho thời điểm check-in.")
                 port_id = int(_row_value(schedule, "port_id", 0))
                 cursor.execute(
                     """
@@ -195,23 +180,28 @@ def checkin_request(
                 )
                 session = cursor.fetchone()
                 session_id = int(_row_value(session, "session_id", 0))
+                # Walk-in đang chờ/giữ cổng đã ngồi vào cổng: rời hàng chờ ảo (ticket 19).
                 cursor.execute(
-                    "UPDATE charging_request SET status = 'CHARGING' WHERE request_id = %s AND user_id = %s",
+                    """
+                    UPDATE charging_request
+                    SET status = 'CHARGING',
+                        walkin_status = CASE WHEN is_walk_in THEN 'SEATED' END,
+                        held_port_id = NULL, hold_expires_at = NULL
+                    WHERE request_id = %s AND user_id = %s
+                    """,
                     (request_id, user.user_id),
                 )
                 is_late = checked_at > arrival_time
+                if is_late:
+                    job_id = enqueue_optimization(cursor, cluster_id, "LATE_CHECKIN", request_ids=[request_id])
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Could not check in charging request") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không check-in được yêu cầu sạc.") from exc
     finally:
         connection.close()
 
     response = {"request_id": request_id, "session_id": session_id, "port_id": port_id, "status": "CHARGING"}
     if is_late:
-        try:
-            result = trigger_cluster_reoptimize(cluster_id, trigger_type="LATE_CHECKIN")
-        except AIUpstreamError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-        response["optimization_status"] = result.status.value
+        response.update(queued_fields(job_id))
     return response

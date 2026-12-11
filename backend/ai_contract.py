@@ -1,4 +1,8 @@
-"""Database-to-AI contract, serialized cluster optimization, and schedule writes."""
+"""Database-to-AI contract (snapshot, AI call) and schedule writes.
+
+The cluster re-optimization flow (locking, versions, stale results) lives in
+``backend.reoptimize``.
+"""
 
 from __future__ import annotations
 
@@ -16,7 +20,10 @@ import httpx
 from pydantic import ValidationError
 
 from ai_engine.schemas import FeasibilityResponse, OptimizeRequest, OptimizeResponse
+from backend import tariff_book
+from backend.clock import SLOT_MINUTES
 from backend.db import connect
+from backend.schedule_diff import schedule_change_notice
 
 
 LOG = logging.getLogger(__name__)
@@ -26,7 +33,6 @@ FEASIBILITY_TIMEOUT_SECONDS = 3.0
 COMMIT_STATUSES = ("CONFIRMED", "CHARGING")
 COMMIT_EPS_KWH = Decimal("0.001")
 DEFAULT_HORIZON_SLOTS = 96
-SLOT_MINUTES = 15
 TERMINAL_REQUEST_STATUSES = ("DONE", "CANCELLED", "NO_SHOW", "FAILED")
 
 CONNECTOR_MAP = {
@@ -130,27 +136,44 @@ def _time_interval(day: date, start: time | str, end: time | str, tz: Any) -> tu
     return interval_start, interval_end
 
 
-def _station_intervals(
+def station_open_windows(
     station: Mapping[str, Any], start: datetime, end: datetime
 ) -> list[tuple[datetime, datetime]]:
-    """Giờ mở cửa lặp hằng ngày, cắt theo horizon [start, end).
+    """Every opening window of a station that overlaps ``[start, end)``, clipped to it.
 
-    Trạm 06:00-22:00 với horizon 24 h bắt đầu 08:00 cho hai khoảng:
-    08:00-22:00 hôm nay và 06:00-08:00 ngày mai. Các khoảng chạm nhau được gộp.
+    Daily hours recur, so a horizon longer than one window can hold several windows
+    (and a window crossing midnight may have opened the day before ``start``).
     """
     if station["is_24h"]:
         return [(start, end)]
-    intervals: list[tuple[datetime, datetime]] = []
+    windows = []
     day = start.date() - timedelta(days=1)
-    while day <= end.date():
+    while True:
         opening, closing = _time_interval(day, station["open_time"], station["close_time"], start.tzinfo)
-        opening, closing = max(opening, start), min(closing, end)
-        if opening < closing:
-            if intervals and opening <= intervals[-1][1]:
-                intervals[-1] = (intervals[-1][0], max(intervals[-1][1], closing))
-            else:
-                intervals.append((opening, closing))
+        if opening >= end:
+            return windows
+        if closing > start:
+            windows.append((max(opening, start), min(closing, end)))
         day += timedelta(days=1)
+
+
+def _station_intervals(
+    station: Mapping[str, Any], start: datetime, end: datetime
+) -> list[tuple[datetime, datetime]]:
+    """Giờ mở cửa lặp hằng ngày gửi cho AI (EV-N01), cắt theo horizon [start, end).
+
+    Trạm 06:00-22:00 với horizon 24 h bắt đầu 08:00 cho hai khoảng:
+    08:00-22:00 hôm nay và 06:00-08:00 ngày mai. Các khoảng chạm nhau được gộp
+    (trạm mở 00:00-00:00 thành một khoảng liền).
+    """
+    intervals: list[tuple[datetime, datetime]] = []
+    for opening, closing in station_open_windows(station, start, end):
+        if opening >= closing:
+            continue
+        if intervals and opening <= intervals[-1][1]:
+            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], closing))
+        else:
+            intervals.append((opening, closing))
     return intervals
 
 
@@ -179,70 +202,6 @@ def _commitment_fields(row: Mapping[str, Any], status: str, tz: Any) -> dict[str
         "commit_until": until.astimezone(tz).isoformat(timespec="seconds") if until is not None else None,
     }
 
-
-def _build_tariffs(
-    cursor: Any,
-    cluster_id: int,
-    start: datetime,
-    end: datetime,
-) -> list[dict[str, Any]]:
-    rows = _fetchall(
-        cursor,
-        """
-        SELECT day_type, start_time, end_time, price_vnd_kwh, valid_from, valid_to
-        FROM tariff_window
-        WHERE cluster_id = %s
-          AND day_type IN ('MON_SAT', 'SUNDAY', 'WEEKDAY', 'WEEKEND')
-          AND valid_from <= %s::date
-          AND valid_to >= %s::date
-        ORDER BY valid_from, start_time, tariff_id
-        """,
-        (cluster_id, end.date(), start.date()),
-    )
-    result: list[dict[str, Any]] = []
-    day = start.date()
-    while datetime.combine(day, time.min, start.tzinfo) < end:
-        evn_day = "MON_SAT" if day.weekday() < 6 else "SUNDAY"
-        legacy_day = "WEEKDAY" if day.weekday() < 5 else "WEEKEND"
-        active = [
-            row for row in rows
-            if row["valid_from"] <= day <= row["valid_to"]
-        ]
-        date_rows = [row for row in active if row["day_type"] == evn_day]
-        if not date_rows:
-            date_rows = [row for row in active if row["day_type"] == legacy_day]
-        selected: dict[tuple[time, time], dict[str, Any]] = {}
-        for row in date_rows:
-            interval_key = (_as_time(row["start_time"]), _as_time(row["end_time"]))
-            previous = selected.get(interval_key)
-            if previous is None or row["valid_from"] > previous["valid_from"]:
-                selected[interval_key] = row
-            elif row["valid_from"] == previous["valid_from"]:
-                raise ValueError(f"Overlapping tariff_window rows for cluster {cluster_id} on {day}")
-        for row in sorted(selected.values(), key=lambda item: _as_time(item["start_time"])):
-            interval_start, interval_end = _time_interval(
-                day, row["start_time"], row["end_time"], start.tzinfo
-            )
-            clipped_start, clipped_end = max(start, interval_start), min(end, interval_end)
-            if clipped_start < clipped_end:
-                result.append({
-                    "start_time": clipped_start.isoformat(timespec="seconds"),
-                    "end_time": clipped_end.isoformat(timespec="seconds"),
-                    "price_vnd_kwh": float(row["price_vnd_kwh"]),
-                })
-        day += timedelta(days=1)
-
-    result.sort(key=lambda item: item["start_time"])
-    cursor_time = start
-    for tariff in result:
-        interval_start = datetime.fromisoformat(tariff["start_time"])
-        interval_end = datetime.fromisoformat(tariff["end_time"])
-        if interval_start != cursor_time:
-            raise ValueError(f"Tariff window gap or overlap at {cursor_time.isoformat()}")
-        cursor_time = interval_end
-    if cursor_time != end:
-        raise ValueError(f"Tariffs do not cover snapshot horizon ending {end.isoformat()}")
-    return result
 
 
 def build_cluster_snapshot(
@@ -310,7 +269,8 @@ def build_cluster_snapshot(
                cr.priority_weight, cr.status, vm.connector_type, cr.soc_now, cr.eta,
                cr.committed_kwh, cr.commit_until, cr.hourly_rounding,
                COALESCE(delivered.energy_delivered_kwh, 0) AS energy_delivered_kwh,
-               active_session.port_id AS locked_port_id
+               -- Phiên đang mở khóa cổng; walk-in đang được giữ cổng (ticket 19) cũng vậy.
+               COALESCE(active_session.port_id, held.port_id) AS locked_port_id
         FROM charging_request cr
         JOIN charging_station s ON s.station_id = cr.station_id
         JOIN vehicle v ON v.vehicle_id = cr.vehicle_id
@@ -329,6 +289,9 @@ def build_cluster_snapshot(
             ORDER BY cs.start_time DESC
             LIMIT 1
         ) active_session ON TRUE
+        LEFT JOIN port held
+               ON held.port_id = cr.held_port_id AND cr.walkin_status = 'HELD'
+              AND cr.hold_expires_at > %s AND held.status = 'ACTIVE'
         WHERE cr.cluster_id = %s
           AND s.status = 'ACTIVE'
           AND cr.status IN ('PENDING', 'SCHEDULED', 'CONFIRMED', 'CHARGING')
@@ -336,7 +299,7 @@ def build_cluster_snapshot(
           AND cr.arrival_time < %s
         ORDER BY cr.request_id
         """,
-        (cluster_id, now, horizon_end),
+        (now, cluster_id, now, horizon_end),
     )
     request_ids = {int(row["request_id"]) for row in request_rows}
     locked_ports = {
@@ -427,6 +390,21 @@ def build_cluster_snapshot(
             ]
         station_payloads.append(station_payload)
 
+    # Lịch đã chạy và slot hiện tại (slot 0, bắt đầu đúng mốc ``now`` đã căn): AI đóng băng
+    # slot 0 khi nó có trong previous_schedule (NEW-N09). Slot 0 trên cổng không còn ACTIVE
+    # không được giữ (cổng hỏng không cấp điện), AI xếp lại phần đó.
+    active_ports = {
+        int(port["port_id"])
+        for station in station_payloads
+        for port in station["ports"]
+        if port["status"] == "ACTIVE"
+    }
+    # Request đã đủ điện bị AI bỏ khỏi bài toán: không gửi slot 0 đóng băng cho nó.
+    needs_energy = {
+        int(item["request_id"])
+        for item in request_payloads
+        if item["energy_needed_kwh"] - item["energy_delivered_kwh"] > 1e-6
+    }
     previous_rows = _fetchall(
         cursor,
         """
@@ -435,7 +413,7 @@ def build_cluster_snapshot(
         JOIN charging_request cr ON cr.request_id = sc.request_id
         WHERE cr.cluster_id = %s
           AND sc.is_active = TRUE
-          AND sc.slot_start + INTERVAL '15 minutes' <= %s
+          AND sc.slot_start <= %s
         ORDER BY sc.slot_start, sc.request_id, sc.port_id
         """,
         (cluster_id, now),
@@ -449,10 +427,21 @@ def build_cluster_snapshot(
         }
         for row in previous_rows
         if int(row["request_id"]) in request_ids
-        and row["slot_start"] + timedelta(minutes=SLOT_MINUTES) <= now
+        and row["slot_start"] <= now
+        and (
+            row["slot_start"] < now
+            or (int(row["port_id"]) in active_ports and int(row["request_id"]) in needs_energy)
+        )
     ]
 
-    tariffs = _build_tariffs(cursor, cluster_id, now, horizon_end)
+    tariffs = [
+        {
+            "start_time": interval.start.isoformat(timespec="seconds"),
+            "end_time": interval.end.isoformat(timespec="seconds"),
+            "price_vnd_kwh": float(interval.price_vnd_kwh),
+        }
+        for interval in tariff_book.timeline(cursor, cluster_id, now, horizon_end, tz=tz)
+    ]
     body = {
         "cluster_id": int(cluster_id),
         "input_version": int(input_version),
@@ -496,11 +485,108 @@ def _decimal(value: Any) -> Decimal:
     return Decimal(str(value))
 
 
-def _schedule_signature(items: Iterable[Mapping[str, Any]]) -> tuple[tuple[int, str], ...]:
+def _schedule_signature(items: Iterable[Mapping[str, Any]]) -> tuple[tuple[int, datetime], ...]:
+    # So mốc thời gian, không so chuỗi: DB trả slot cũ theo múi giờ phiên (UTC), AI trả +07:00.
     return tuple(sorted(
-        (int(item["port_id"]), datetime.fromisoformat(str(item["slot_start"])).isoformat())
+        (int(item["port_id"]), datetime.fromisoformat(str(item["slot_start"])))
         for item in items
     ))
+
+
+def _slot_pairs(items: Iterable[Mapping[str, Any]]) -> list[tuple[int, datetime]]:
+    return [
+        (int(item["port_id"]), datetime.fromisoformat(str(item["slot_start"])))
+        for item in items
+    ]
+
+
+def _notify_schedule_changes(
+    cursor: Any,
+    *,
+    changed: list[tuple[int, Decimal, Decimal]],
+    users: Mapping[int, Any],
+    old_slots: Mapping[int, list[dict[str, Any]]],
+    new_slots: Mapping[int, list[dict[str, Any]]],
+    old_versions: Mapping[int, int],
+    version: int,
+    run_id: int,
+    job_id: int,
+    cluster_id: int,
+    trigger_type: str,
+    tz: Any,
+) -> None:
+    """Ghi SCHEDULE_CHANGED kèm diff (version, cổng/giờ cũ → mới, lý do) cho từng request đổi lịch."""
+    # Lý do: mọi sự kiện đã gộp vào job (hàng đợi); lượt gọi trực tiếp không có event → trigger_type.
+    trigger_codes = [
+        row["event_type"]
+        for row in _fetchall(
+            cursor,
+            """
+            SELECT e.event_type
+            FROM optimization_job j
+            JOIN outbox_event e ON e.event_id = ANY(j.event_ids)
+            WHERE j.job_id = %s
+            ORDER BY e.event_id
+            """,
+            (job_id,),
+        )
+    ] or [trigger_type]
+    port_ids = sorted({
+        int(item["port_id"])
+        for request_id, _, _ in changed
+        for item in (*old_slots.get(request_id, ()), *new_slots.get(request_id, ()))
+    })
+    port_codes = {
+        int(row["port_id"]): row["port_code"]
+        for row in _fetchall(
+            cursor, "SELECT port_id, port_code FROM port WHERE port_id = ANY(%s)", (port_ids,),
+        )
+    } if port_ids else {}
+    for request_id, old_missing, new_missing in changed:
+        title, body, payload = schedule_change_notice(
+            version=version,
+            previous_version=old_versions.get(request_id),
+            run_id=run_id,
+            job_id=job_id,
+            cluster_id=cluster_id,
+            trigger_codes=trigger_codes,
+            old_slots=_slot_pairs(old_slots.get(request_id, [])),
+            new_slots=_slot_pairs(new_slots.get(request_id, [])),
+            port_codes=port_codes,
+            old_shortfall_kwh=old_missing,
+            new_shortfall_kwh=new_missing,
+            tz=tz,
+        )
+        cursor.execute(
+            """
+            INSERT INTO notification (user_id, request_id, type, title, body, payload_json)
+            VALUES (%s, %s, 'SCHEDULE_CHANGED', %s, %s, %s::jsonb)
+            """,
+            (users[request_id], request_id, title, body, _json(payload)),
+        )
+
+
+# Câu giải thích thêm vào explanation khi lịch là FALLBACK (CLAUDE.md §6.7: nêu lý do thực tế).
+FALLBACK_REASON_TEXT = {
+    "THRESHOLD_EXCEEDED": "số request vượt ngưỡng của bộ giải chính",
+    "TIME_BUDGET_EXHAUSTED": "bộ giải chính hết thời gian cho phép",
+    "SEED_NOT_IMPROVED": "bộ giải chính không cải thiện được nghiệm ban đầu",
+    "SOLVER_ERROR": "bộ giải chính gặp lỗi",
+}
+
+
+def fallback_reason_of(response: Mapping[str, Any]) -> str | None:
+    """``fallback_reason`` AI trả (chuỗi enum), None khi NONE/không có."""
+    reason = response.get("fallback_reason")
+    reason = getattr(reason, "value", reason)
+    return None if reason in (None, "", "NONE") else str(reason)
+
+
+def _with_fallback_note(explanation: str | None, status: str, algorithm: str, reason: str | None) -> str | None:
+    if status != "FALLBACK" or reason is None:
+        return explanation
+    note = f"Lịch dự phòng ({algorithm}): {FALLBACK_REASON_TEXT.get(reason, reason)} ({reason})."
+    return f"{explanation} {note}" if explanation else note
 
 
 def save_schedule_version(
@@ -523,6 +609,7 @@ def save_schedule_version(
     )
     status = str(response["status"])
     algorithm = response.get("algorithm")
+    fallback_reason = fallback_reason_of(response)
     if status == "ERROR" or not algorithm:
         raise AIUpstreamError(502, "AI Engine returned no usable optimization result")
     allowed_statuses = {"OPTIMAL", "FEASIBLE", "FALLBACK", "INFEASIBLE"}
@@ -562,7 +649,7 @@ def save_schedule_version(
     prior_schedules = _fetchall(
         cursor,
         """
-        SELECT sc.request_id, sc.port_id, sc.slot_start
+        SELECT sc.request_id, sc.port_id, sc.slot_start, sc.version
         FROM schedule sc
         JOIN charging_request cr ON cr.request_id = sc.request_id
         WHERE cr.cluster_id = %s AND sc.is_active = TRUE AND sc.slot_start >= %s
@@ -571,11 +658,17 @@ def save_schedule_version(
         (cluster_id, snapshot_time),
     )
     old_schedule_by_request: dict[int, list[dict[str, Any]]] = {}
+    old_version_by_request: dict[int, int] = {}
     for row in prior_schedules:
-        old_schedule_by_request.setdefault(int(row["request_id"]), []).append({
+        request_id = int(row["request_id"])
+        old_schedule_by_request.setdefault(request_id, []).append({
             "port_id": int(row["port_id"]),
             "slot_start": row["slot_start"].isoformat(),
         })
+        if row["version"] is not None:
+            old_version_by_request[request_id] = max(
+                old_version_by_request.get(request_id, 0), int(row["version"]),
+            )
     prior_results = _fetchall(
         cursor,
         """
@@ -595,7 +688,39 @@ def save_schedule_version(
     for request_id, row in old_requests.items():
         old_shortfall.setdefault(request_id, _decimal(row["shortfall_kwh"] or 0))
 
-    # Retire only future rows in this cluster. Completed/current slots remain active.
+    # Slot đã bắt đầu (slot 0 đang chạy) được AI giữ nguyên và ghi lại: giữ đơn giá đã chốt.
+    started_prices = {
+        (int(row["request_id"]), int(row["port_id"]), row["slot_start"]): row["unit_price_vnd"]
+        for row in _fetchall(
+            cursor,
+            """
+            SELECT sc.request_id, sc.port_id, sc.slot_start, sc.unit_price_vnd
+            FROM schedule sc
+            JOIN charging_request cr ON cr.request_id = sc.request_id
+            WHERE cr.cluster_id = %s AND sc.is_active = TRUE
+              AND sc.slot_start >= %s AND sc.slot_start < CURRENT_TIMESTAMP
+              AND sc.unit_price_vnd IS NOT NULL
+            """,
+            (cluster_id, snapshot_time),
+        )
+    }
+    tariffs = [
+        (
+            datetime.fromisoformat(str(item["start_time"])),
+            datetime.fromisoformat(str(item["end_time"])),
+            _decimal(item["price_vnd_kwh"]),
+        )
+        for item in snapshot.get("tariffs", [])
+    ]
+
+    def unit_price(request_id: int, port_id: int, slot_start: datetime) -> Decimal | None:
+        kept = started_prices.get((request_id, port_id, slot_start))
+        if kept is not None:
+            return kept
+        return next((price for start, end, price in tariffs if start <= slot_start < end), None)
+
+    # Retire rows from the snapshot's slot 0 on; elapsed slots remain active. The AI keeps
+    # the running slot 0 (sent in previous_schedule) and it is written again below.
     cursor.execute(
         """
         UPDATE schedule sc
@@ -613,9 +738,9 @@ def save_schedule_version(
     cursor.execute(
         """
         INSERT INTO optimization_run (
-            cluster_id, job_id, algorithm, trigger_type, status, solve_ms,
+            cluster_id, job_id, algorithm, trigger_type, status, fallback_reason, solve_ms,
             seed, slot_minutes, n_requests, input_json, kpi_json
-        ) VALUES (%s, %s, %s, %s, %s, %s, 42, 15, %s, %s::jsonb, %s::jsonb)
+        ) VALUES (%s, %s, %s, %s, %s, %s, %s, 42, 15, %s, %s::jsonb, %s::jsonb)
         RETURNING run_id
         """,
         (
@@ -624,6 +749,7 @@ def save_schedule_version(
             str(algorithm),
             trigger_type,
             status,
+            fallback_reason,
             int(_decimal(response["solve_ms"]).quantize(Decimal("1"), rounding=ROUND_HALF_UP)),
             len(snapshot["requests"]),
             _json({**dict(snapshot), "input_version": input_version}),
@@ -648,7 +774,7 @@ def save_schedule_version(
                 result["shortfall_kwh"],
                 result["expected_soc"],
                 result["estimated_cost_vnd"],
-                result["explanation"],
+                _with_fallback_note(result["explanation"], status, str(algorithm), fallback_reason),
             ),
         )
 
@@ -660,8 +786,9 @@ def save_schedule_version(
         future_schedules.append(item)
         cursor.execute(
             """
-            INSERT INTO schedule (run_id, request_id, port_id, slot_start, power_kw, version, is_active)
-            VALUES (%s, %s, %s, %s, %s, %s, TRUE)
+            INSERT INTO schedule (
+                run_id, request_id, port_id, slot_start, power_kw, version, is_active, unit_price_vnd
+            ) VALUES (%s, %s, %s, %s, %s, %s, TRUE, %s)
             """,
             (
                 run_id,
@@ -670,6 +797,7 @@ def save_schedule_version(
                 slot_start,
                 item["power_kw"],
                 input_version,
+                unit_price(int(item["request_id"]), int(item["port_id"]), slot_start),
             ),
         )
 
@@ -680,6 +808,7 @@ def save_schedule_version(
             "slot_start": item["slot_start"],
         })
     new_ids = {int(request_id) for request_id in new_request_ids}
+    changed: list[tuple[int, Decimal, Decimal]] = []
     # Cam kết vừa bị phá (lần trước còn giữ đủ): thông báo khẩn thay cho thông báo đổi lịch thường.
     promised = {
         int(item["request_id"]): (_decimal(item["committed_kwh"]), _decimal(item["energy_needed_kwh"]))
@@ -716,18 +845,22 @@ def save_schedule_version(
         new_missing = _decimal(new_result["shortfall_kwh"]).quantize(Decimal("0.000001"))
         old_missing = old_shortfall.get(request_id, Decimal(0)).quantize(Decimal("0.000001"))
         if old_signature != new_signature or old_missing != new_missing:
-            cursor.execute(
-                """
-                INSERT INTO notification (user_id, request_id, type, title, body)
-                VALUES (%s, %s, 'SCHEDULE_CHANGED', %s, %s)
-                """,
-                (
-                    old["user_id"],
-                    request_id,
-                    "Lịch sạc đã thay đổi",
-                    "Cổng, khung giờ hoặc lượng điện còn thiếu trong lịch sạc đã thay đổi.",
-                ),
-            )
+            changed.append((request_id, old_missing, new_missing))
+    if changed:
+        _notify_schedule_changes(
+            cursor,
+            changed=changed,
+            users={request_id: old_requests[request_id]["user_id"] for request_id, _, _ in changed},
+            old_slots=old_schedule_by_request,
+            new_slots=new_schedule_by_request,
+            old_versions=old_version_by_request,
+            version=input_version,
+            run_id=run_id,
+            job_id=job_id,
+            cluster_id=cluster_id,
+            trigger_type=trigger_type,
+            tz=snapshot_time.tzinfo or timezone.utc,
+        )
 
     for request_id, result in result_by_id.items():
         cursor.execute(
@@ -811,123 +944,3 @@ def check_booking_feasibility(
     except Exception as exc:  # Kiểm tra khả thi chỉ để tham khảo, không được chặn đơn.
         LOG.warning("Bỏ qua kiểm tra khả thi cho request %s: %s", request_id, type(exc).__name__)
         return None
-
-
-def trigger_cluster_reoptimize(
-    cluster_id: int,
-    *,
-    new_request_ids: Iterable[int] = (),
-    trigger_event_id: int | None = None,
-    snapshot_time: datetime | None = None,
-    trigger_type: str = "NEW_BOOKING",
-) -> OptimizeResponse:
-    """Serialize one cluster run and persist job/outbox failures for retry."""
-    connection = connect()
-    failure: Exception | None = None
-    result: OptimizeResponse | None = None
-    try:
-        cursor = connection.cursor()
-        try:
-            # This must be the first SQL statement in the transaction, before target_version/input_version.
-            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (int(cluster_id),))
-            cursor.execute(
-                "SELECT COALESCE(MAX(target_version), 0) + 1 FROM optimization_job WHERE cluster_id = %s",
-                (int(cluster_id),),
-            )
-            input_version = int(cursor.fetchone()[0])
-            cursor.execute(
-                """
-                INSERT INTO optimization_job (cluster_id, target_version, status, events_count, started_at)
-                VALUES (%s, %s, 'RUNNING', 1, CURRENT_TIMESTAMP)
-                RETURNING job_id
-                """,
-                (int(cluster_id), input_version),
-            )
-            job_id = int(cursor.fetchone()[0])
-            cursor.execute(
-                """
-                INSERT INTO outbox_event (
-                    cluster_id, aggregate_type, aggregate_id, event_type, payload_json, dedupe_key
-                ) VALUES (%s, 'OPTIMIZATION_JOB', %s, 'OPTIMIZATION_REQUESTED', %s::jsonb, %s)
-                RETURNING event_id
-                """,
-                (
-                    int(cluster_id),
-                    job_id,
-                    _json({
-                        "job_id": job_id,
-                        "cluster_id": int(cluster_id),
-                        "input_version": input_version,
-                        "trigger_type": trigger_type,
-                    }),
-                    f"optimization:{cluster_id}:{input_version}",
-                ),
-            )
-            job_event_id = int(cursor.fetchone()[0])
-            cursor.execute("SAVEPOINT optimization_attempt")
-            try:
-                now = snapshot_time or datetime.now(_cluster_timezone("Asia/Ho_Chi_Minh"))
-                snapshot = build_cluster_snapshot(
-                    cursor,
-                    int(cluster_id),
-                    input_version,
-                    snapshot_time=now,
-                )
-                result = _call_ai(snapshot)
-                run_id = save_schedule_version(
-                    cursor,
-                    cluster_id=int(cluster_id),
-                    job_id=job_id,
-                    input_version=input_version,
-                    snapshot=snapshot,
-                    ai_response=result,
-                    snapshot_time=now,
-                    trigger_type=trigger_type,
-                    new_request_ids=new_request_ids,
-                )
-                cursor.execute(
-                    "UPDATE optimization_job SET status = 'COMPLETED', finished_at = CURRENT_TIMESTAMP WHERE job_id = %s",
-                    (job_id,),
-                )
-                cursor.execute(
-                    "UPDATE outbox_event SET status = 'PUBLISHED', published_at = CURRENT_TIMESTAMP WHERE event_id = %s",
-                    (job_event_id,),
-                )
-                if trigger_event_id is not None:
-                    cursor.execute(
-                        "UPDATE outbox_event SET status = 'PUBLISHED', published_at = CURRENT_TIMESTAMP WHERE event_id = %s",
-                        (int(trigger_event_id),),
-                    )
-                cursor.execute(
-                    "UPDATE optimization_run SET input_json = input_json || %s::jsonb WHERE run_id = %s",
-                    (_json({"job_id": job_id, "input_version": input_version}), run_id),
-                )
-            except Exception as exc:
-                cursor.execute("ROLLBACK TO SAVEPOINT optimization_attempt")
-                cursor.execute(
-                    "UPDATE optimization_job SET status = 'FAILED', finished_at = CURRENT_TIMESTAMP, attempt_count = attempt_count + 1 WHERE job_id = %s",
-                    (job_id,),
-                )
-                cursor.execute(
-                    "UPDATE outbox_event SET status = 'FAILED', attempts = attempts + 1 WHERE event_id = %s",
-                    (job_event_id,),
-                )
-                failure = exc
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
-        finally:
-            cursor.close()
-    finally:
-        connection.close()
-
-    if failure is not None:
-        if isinstance(failure, AIUpstreamError):
-            raise failure
-        if isinstance(failure, (ValueError, ValidationError)):
-            raise AIUpstreamError(502, f"Could not build or save the AI schedule: {failure}") from failure
-        raise AIUpstreamError(503, f"Optimization failed: {type(failure).__name__}") from failure
-    if result is None:
-        raise AIUpstreamError(503, "Optimization did not produce a result")
-    return result

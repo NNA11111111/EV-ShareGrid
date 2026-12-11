@@ -40,7 +40,23 @@ class BenchmarkPoint {
     this.variant,
     this.llfThroughput = false,
     this.clusters = const [],
+    this.scenarioName,
+    this.codeVersion,
+    this.measuredAt,
+    this.isSimulated = true,
   });
+
+  /// `scenario_name` of a stored row; null for the report file.
+  final String? scenarioName;
+
+  /// Code that produced the row (`code_version`); null if not recorded.
+  final String? codeVersion;
+
+  /// When the row was measured; null for the report file.
+  final DateTime? measuredAt;
+
+  /// Benchmark scenarios are simulated unless the row says otherwise.
+  final bool isSimulated;
 
   final String milestone;
   final String? tariff;
@@ -129,8 +145,43 @@ class BenchmarkPoint {
       actualAlgorithms: [?_text(data['algorithm'])],
       variant: row['repeat_no'] is int ? "Lượt ${row['repeat_no']}" : null,
       metrics: BenchmarkMetrics({'kpi': data, ...data}),
+      scenarioName: _text(row['scenario_name']),
+      codeVersion: _text(row['code_version']) ?? _text(data['code_version']),
+      measuredAt: DateTime.tryParse(_text(row['measured_at']) ?? ''),
+      isSimulated:
+          row['is_simulated'] != false && data['is_simulated'] != false,
     );
   }
+}
+
+/// A row of `GET /admin/benchmark/scenarios`.
+class BenchmarkScenario {
+  BenchmarkScenario(Map<String, dynamic> row)
+    : id = row['scenario_id'] is int ? row['scenario_id'] as int : null,
+      name = _requiredText(row['name'], 'name'),
+      aiScenarioId = _text(row['ai_scenario_id']),
+      runnable = row['runnable'] == true,
+      isSimulated = row['is_simulated'] != false,
+      seed = row['seed'] is int ? row['seed'] as int : null,
+      activeRequests = row['active_requests'] is int
+          ? row['active_requests'] as int
+          : null,
+      resultCount = row['result_count'] is int ? row['result_count'] as int : 0;
+
+  /// `scenario_id` in the DB; null for an AI Engine scenario not run yet.
+  final int? id;
+  final String name;
+  final String? aiScenarioId;
+
+  /// False for descriptive-only scenarios: shown, but they cannot be run.
+  final bool runnable;
+  final bool isSimulated;
+  final int? seed;
+  final int? activeRequests;
+  final int resultCount;
+
+  /// `scenario_id` for `POST /admin/benchmark/run`: the DB id, else the key.
+  Object? get runKey => id ?? aiScenarioId;
 }
 
 Map<String, dynamic> _object(Object? value, String field) {

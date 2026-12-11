@@ -1,5 +1,4 @@
 from datetime import datetime, timezone
-from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
@@ -34,7 +33,10 @@ class HostCursor:
             self.one = (42, "ACTIVE")
         elif "UPDATE port p SET status" in normalized:
             if self.owned:
-                self.one = {"port_id": 42, "status": "OFFLINE", "cluster_id": 7}
+                self.one = {"port_id": 42, "status": "OFFLINE", "expected_back_at": None, "cluster_id": 7,
+                            "old_status": "ACTIVE", "old_expected_back_at": None}
+        elif "INSERT INTO audit_log" in normalized:
+            pass
         elif "FROM schedule sc" in normalized:
             self.many = [{
                 "schedule_id": 901,
@@ -143,14 +145,17 @@ def test_port_fault_is_owner_scoped_and_reoptimizes(monkeypatch):
     calls = []
     monkeypatch.setattr(
         host,
-        "trigger_cluster_reoptimize",
-        lambda cluster_id, **kwargs: calls.append((cluster_id, kwargs)) or SimpleNamespace(status=SimpleNamespace(value="FEASIBLE")),
+        "enqueue_optimization",
+        lambda cursor, cluster_id, trigger_type, **kwargs: calls.append((cluster_id, trigger_type)) or 41,
     )
 
     response = client.patch("/api/v1/host/ports/42/status", json={"status": "OFFLINE"})
 
     assert response.status_code == 200
-    assert calls == [(7, {"trigger_type": "PORT_FAULT"})]
+    assert calls == [(7, "PORT_FAULT")]
+    assert response.json()["reoptimize"] == {
+        "status": "QUEUED", "code": None, "reason": None, "solver_status": None, "version": None, "job_id": 41,
+    }
 
 
 def test_user_cannot_promote_themselves_to_host_with_role_header(monkeypatch):

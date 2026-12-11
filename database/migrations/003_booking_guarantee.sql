@@ -1,7 +1,7 @@
 -- EV-N06: cam kết kWh khi người dùng xác nhận lịch và tùy chọn "Làm tròn theo giờ".
 -- (Số 002 dành cho migration nhãn nguồn dữ liệu trạm theo kế hoạch dữ liệu.)
--- Chạy lại được nhiều lần trên cùng volume.
-BEGIN;
+-- Chạy lại được nhiều lần trên cùng volume. Không viết BEGIN/COMMIT: backend/migrations.py
+-- chạy cả lượt migration trong một transaction.
 ALTER TABLE charging_request ADD COLUMN IF NOT EXISTS committed_kwh NUMERIC(14,6);
 ALTER TABLE charging_request ADD COLUMN IF NOT EXISTS commit_until TIMESTAMPTZ;
 ALTER TABLE charging_request ADD COLUMN IF NOT EXISTS hourly_rounding BOOLEAN NOT NULL DEFAULT FALSE;
@@ -27,4 +27,3 @@ CREATE TRIGGER trg_clear_commitment_on_edit
           OR OLD.soc_now IS DISTINCT FROM NEW.soc_now
           OR OLD.soc_target IS DISTINCT FROM NEW.soc_target)
     EXECUTE FUNCTION clear_commitment_on_edit();
-COMMIT;

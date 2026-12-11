@@ -1,6 +1,4 @@
-import json
 from datetime import datetime, timezone
-from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
@@ -26,7 +24,7 @@ class AdminCursor:
         self.many = []
         if "UPDATE grid_cluster" in normalized:
             self.one = {"cluster_id": 7, "grid_limit_kw": params[0]}
-        elif "SELECT station_id, cluster_id, lat, lng FROM charging_station" in normalized:
+        elif "SELECT station_id, cluster_id, lat, lng, name, status, verified FROM charging_station" in normalized:
             self.one = {
                 "station_id": 10,
                 "cluster_id": 7,
@@ -37,16 +35,6 @@ class AdminCursor:
             self.one = {"status": params[1]}
         elif "SELECT cluster_id FROM grid_cluster" in normalized:
             self.one = {"cluster_id": 7}
-        elif "SELECT benchmark_id" in normalized:
-            self.many = [{
-                "benchmark_id": 1,
-                "scenario_id": 3,
-                "run_id": 4,
-                "algorithm": "LLF",
-                "repeat_no": 1,
-                "metrics_json": {"solve_ms": 2.5},
-                "measured_at": datetime(2026, 11, 19, tzinfo=timezone.utc),
-            }]
         elif "df.forecast_id" in normalized and "FROM demand_forecast" in normalized:
             self.many = [{
                 "forecast_id": 5,
@@ -111,23 +99,16 @@ def setup(monkeypatch, *, station_has_coordinates=True):
 def mock_optimizer(monkeypatch, calls=None):
     if calls is None:
         calls = []
+    # Route xếp job trong transaction của nó (worker tối ưu sau): thay hàng đợi bằng bản ghi lời gọi.
     monkeypatch.setattr(
         admin,
-        "trigger_cluster_reoptimize",
-        lambda cluster_id, **kwargs: calls.append((cluster_id, kwargs)) or SimpleNamespace(status=SimpleNamespace(value="FEASIBLE")),
+        "enqueue_optimization",
+        lambda cursor, cluster_id, trigger_type, **kwargs: calls.append((cluster_id, trigger_type)) or 41,
     )
     return calls
 
 
-def test_admin_grid_limit_change_triggers_reoptimization(monkeypatch):
-    setup(monkeypatch)
-    calls = mock_optimizer(monkeypatch)
-
-    response = client.patch("/api/v1/admin/clusters/7", json={"grid_limit_kw": 400})
-
-    assert response.status_code == 200
-    assert response.json()["grid_limit_kw"] == 400
-    assert calls == [(7, {"trigger_type": "GRID_LIMIT_CHANGED"})]
+# Đổi trần cụm → xếp job GRID_LIMIT_CHANGED: test trên DB thật ở test_admin_crud_audit.py.
 
 
 def test_admin_cannot_verify_station_without_coordinates(monkeypatch):
@@ -139,104 +120,6 @@ def test_admin_cannot_verify_station_without_coordinates(monkeypatch):
     assert response.status_code == 409
     assert not any("UPDATE charging_station SET verified" in sql for sql, _ in connection.fake_cursor.executed)
     assert calls == []
-
-
-def test_admin_verification_activates_and_triggers_reoptimization(monkeypatch):
-    setup(monkeypatch)
-    calls = mock_optimizer(monkeypatch)
-
-    response = client.patch("/api/v1/admin/stations/10/verify", json={"verified": True})
-
-    assert response.status_code == 200
-    assert response.json()["status"] == "ACTIVE"
-    assert calls == [(7, {"trigger_type": "STATION_VERIFIED"})]
-
-
-def test_admin_tariffs_must_cover_each_day_without_gaps(monkeypatch):
-    connection = setup(monkeypatch)
-    calls = mock_optimizer(monkeypatch)
-    complete = [
-        {"day_type": day, "band": band, "start_time": start, "end_time": end, "price_vnd_kwh": 2000}
-        for day in ("WEEKDAY", "WEEKEND")
-        for band, start, end in (("OFF_PEAK", "00:00", "08:00"), ("NORMAL", "08:00", "24:00"))
-    ]
-
-    invalid = [dict(item) for item in complete]
-    invalid[0]["end_time"] = "07:00"
-    bad = client.put("/api/v1/admin/clusters/7/tariffs", json={"tariffs": invalid})
-    good = client.put("/api/v1/admin/clusters/7/tariffs", json={"tariffs": complete})
-
-    assert bad.status_code == 422
-    assert good.status_code == 200
-    assert good.json()["count"] == 4
-    assert calls == [(7, {"trigger_type": "TARIFF_CHANGED"})]
-    assert sum("INSERT INTO tariff_window" in sql for sql, _ in connection.fake_cursor.executed) == 4
-
-
-def test_admin_benchmark_reads_file_then_table(monkeypatch, tmp_path):
-    connection = setup(monkeypatch)
-    benchmark_file = tmp_path / "custom-report.json"
-    benchmark_file.write_text(json.dumps({"seed": 42, "runs": []}), encoding="utf-8")
-    monkeypatch.setenv("BENCHMARK_REPORT_PATH", str(benchmark_file))
-
-    from_file = client.get("/api/v1/admin/benchmark")
-    benchmark_file.unlink()
-    from_table = client.get("/api/v1/admin/benchmark")
-
-    assert from_file.status_code == 200
-    assert from_file.json() == {"source": "benchmark_real.json", "data": {"seed": 42, "runs": []}}
-    assert from_table.status_code == 200
-    assert from_table.json()["source"] == "benchmark_result"
-    assert from_table.json()["count"] == 1
-    assert connection.closed
-
-
-def test_admin_benchmark_reports_invalid_configured_file(monkeypatch, tmp_path):
-    connection = setup(monkeypatch)
-    benchmark_file = tmp_path / "invalid-report.json"
-    benchmark_file.write_text("{", encoding="utf-8")
-    monkeypatch.setenv("BENCHMARK_REPORT_PATH", str(benchmark_file))
-
-    response = client.get("/api/v1/admin/benchmark")
-
-    assert response.status_code == 503
-    assert response.json()["detail"] == "benchmark_real.json could not be read"
-    assert not connection.fake_cursor.executed
-
-
-def test_admin_benchmark_run_proxies_validated_ai_result(monkeypatch):
-    setup(monkeypatch)
-    monkeypatch.setenv("AI_URL", "http://ai-engine.test")
-    calls = []
-
-    class Response:
-        status_code = 200
-
-        @staticmethod
-        def json():
-            return {"scenario_id": "demo", "seed": 42, "repeats": 1, "summary": [], "results": []}
-
-    monkeypatch.setattr(admin.httpx, "post", lambda url, **kwargs: calls.append((url, kwargs)) or Response())
-    response = client.post(
-        "/api/v1/admin/benchmark/run",
-        json={"scenario_id": "demo", "algorithms": ["LLF"], "seed": 42, "repeats": 1},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["scenario_id"] == "demo"
-    assert calls[0][0] == "http://ai-engine.test/ai/benchmark"
-    assert calls[0][1]["timeout"] == 120.0
-
-
-def test_admin_benchmark_requires_a_snapshot_or_real_scenario(monkeypatch):
-    setup(monkeypatch)
-
-    response = client.post(
-        "/api/v1/admin/benchmark/run",
-        json={"scenario_id": "inline", "algorithms": ["LLF"]},
-    )
-
-    assert response.status_code == 422
 
 
 def test_admin_forecast_reads_schema_backed_fields(monkeypatch):

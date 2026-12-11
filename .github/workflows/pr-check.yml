@@ -77,3 +77,11 @@ jobs:
       - run: dart format --output=none --set-exit-if-changed lib test
       - run: flutter analyze
       - run: flutter test
+
+  python:
+    name: Python test (backend + AI, PostGIS)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Cùng lệnh chạy cục bộ: compose dựng postgis/postgis:15-3.3 + 2 container pytest.
+      - run: sh scripts/test.sh
