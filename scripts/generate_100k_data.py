@@ -33,6 +33,7 @@ TARGET_CLUSTER_UTILIZATION = 0.80
 CHARGING_EFFICIENCY = 0.90
 MIN_REQUEST_ENERGY_KWH = 15.0
 MAX_REQUEST_ENERGY_KWH = 40.0
+MAX_SOC_NOW = 20.0
 SCENARIOS = [100, 500, 1000, 2500, 5000, 10000]
 QUALITY_CONTROLLED_SCENARIOS = {500, 1000}
 BEHAVIOR_RATIOS = {"short_stay": 0.40, "workplace": 0.35, "overnight": 0.25}
@@ -88,6 +89,19 @@ def scenario_type(request_count):
     return "THROUGHPUT_OVERLOAD"
 
 
+def can_request_min_energy(model):
+    """Xe đủ pin để xin ít nhất MIN_REQUEST_ENERGY_KWH từ SOC cao nhất (20 %).
+
+    Catalog EV-A02 có cổng AC_HOME nên xe máy (pin 3,5 kWh) và Wuling (13,9 kWh) nay có trạm
+    tương thích; 6 kịch bản cũ giữ ngữ nghĩa 15–40 kWh/xe nên loại các mẫu này.
+    """
+    battery_kwh = float(model["battery_kwh"])
+    return (
+        battery_kwh * (100.0 - MAX_SOC_NOW) / 100.0 / CHARGING_EFFICIENCY - 0.001
+        >= MIN_REQUEST_ENERGY_KWH
+    )
+
+
 def _profile_arrival_and_duration(profile, rng):
     if profile == "short_stay":
         hour = int(rng.integers(8, 22))
@@ -123,6 +137,10 @@ def generate_scenario_files():
     df_ports = pd.read_csv(ports_path)
     df_clusters = pd.read_csv(clusters_path)
     active_stations = df_stations[df_stations["status"] == "ACTIVE"].copy()
+    # Hồ sơ cũ có phiên qua đêm (đến 18–23 h, ở 9–12 h) nên chỉ dùng trạm mở 24h.
+    active_stations = active_stations[
+        active_stations["is_24h"].astype(str).str.lower() == "true"
+    ]
     if active_stations.empty:
         raise ValueError("Không có trạm ACTIVE có tọa độ để sinh kịch bản.")
 
@@ -166,6 +184,7 @@ def generate_scenario_files():
             candidate_mask = df_vehicles["model_id"].map(
                 lambda model_id: model_lookup[int(model_id)]["connector_type"]
                 in compatible_connectors
+                and can_request_min_energy(model_lookup[int(model_id)])
             )
             candidates = df_vehicles[candidate_mask]
             candidates = candidates[~candidates["vehicle_id"].isin(used_vehicle_ids)]
@@ -200,7 +219,7 @@ def generate_scenario_files():
             station_id = int(rng.choice(compatible_station_ids))
             arrival, departure, dwell_hours = _profile_arrival_and_duration(profile, rng)
             battery_kwh = float(model["battery_kwh"])
-            soc_now = float(rng.uniform(5.0, 20.0))
+            soc_now = float(rng.uniform(5.0, MAX_SOC_NOW))
             max_energy_kwh = min(
                 MAX_REQUEST_ENERGY_KWH,
                 battery_kwh * (100.0 - soc_now) / 100.0 / CHARGING_EFFICIENCY
@@ -533,8 +552,35 @@ if __name__ == "__main__":
         action="store_true",
         help="Chỉ sinh lại các CSV scenario từ catalog/user/vehicle hiện có.",
     )
+    parser.add_argument(
+        "--ratio",
+        action="store_true",
+        help=(
+            "Sinh bộ kịch bản benchmark EV-N07 theo tỷ lệ cầu/cung R (12 kịch bản + seed lặp "
+            "+ bãi Hướng B + biểu giá FLAT) và data/benchmark/manifest.json."
+        ),
+    )
+    parser.add_argument(
+        "--code-version",
+        help="Ghi đè code_version trong manifest (mặc định: git SHA của HEAD).",
+    )
     args = parser.parse_args()
-    if args.scenarios_only:
+    if args.ratio:
+        from scripts.benchmark_scenarios import generate_benchmark_suite
+
+        manifest = generate_benchmark_suite(version=args.code_version)
+        print("Kịch bản | Hồ sơ | Seed | R mục tiêu | R thực tế theo cụm | Requests")
+        for entry in manifest["scenarios"]:
+            ratios = "; ".join(
+                f"C{cluster}: {meta['actual_ratio']:.4f} ({meta['requests']} req)"
+                for cluster, meta in entry["clusters"].items()
+            )
+            print(
+                f"{entry['name']} | {entry['profile']} | {entry['seed']} | "
+                f"{entry['target_ratio']:.2f} | {ratios} | {entry['request_count']}"
+            )
+        print(f"code_version: {manifest['code_version']}")
+    elif args.scenarios_only:
         generate_scenario_files()
     else:
         generate_100k_dataset()

@@ -1,0 +1,9 @@
+tariff_id,cluster_id,day_type,band,start_time,end_time,price_vnd_kwh,source_ref,valid_from
+1,1,MON_SAT,NORMAL,00:00,24:00,2700,GIẢ ĐỊNH: giá phẳng 2.700 đ/kWh cho bãi có công tơ một giá (A01-1/4 chưa xác minh thực địa),2026-11-01
+2,1,SUNDAY,NORMAL,00:00,24:00,2700,GIẢ ĐỊNH: giá phẳng 2.700 đ/kWh cho bãi có công tơ một giá (A01-1/4 chưa xác minh thực địa),2026-11-01
+3,2,MON_SAT,NORMAL,00:00,24:00,2700,GIẢ ĐỊNH: giá phẳng 2.700 đ/kWh cho bãi có công tơ một giá (A01-1/4 chưa xác minh thực địa),2026-11-01
+4,2,SUNDAY,NORMAL,00:00,24:00,2700,GIẢ ĐỊNH: giá phẳng 2.700 đ/kWh cho bãi có công tơ một giá (A01-1/4 chưa xác minh thực địa),2026-11-01
+5,3,MON_SAT,NORMAL,00:00,24:00,2700,GIẢ ĐỊNH: giá phẳng 2.700 đ/kWh cho bãi có công tơ một giá (A01-1/4 chưa xác minh thực địa),2026-11-01
+6,3,SUNDAY,NORMAL,00:00,24:00,2700,GIẢ ĐỊNH: giá phẳng 2.700 đ/kWh cho bãi có công tơ một giá (A01-1/4 chưa xác minh thực địa),2026-11-01
+7,4,MON_SAT,NORMAL,00:00,24:00,2700,GIẢ ĐỊNH: giá phẳng 2.700 đ/kWh cho bãi có công tơ một giá (A01-1/4 chưa xác minh thực địa),2026-11-01
+8,4,SUNDAY,NORMAL,00:00,24:00,2700,GIẢ ĐỊNH: giá phẳng 2.700 đ/kWh cho bãi có công tơ một giá (A01-1/4 chưa xác minh thực địa),2026-11-01

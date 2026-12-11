@@ -1,0 +1,1412 @@
+{
+  "schema_version": 1,
+  "title": "Kịch bản benchmark EV-N07 theo tỷ lệ cầu/cung R (MÔ PHỎNG)",
+  "data_label": "SIMULATED",
+  "generated_by": "python scripts/generate_100k_data.py --ratio",
+  "code_version": "33c21cdbbbd3da8415811a4579735d4af0f1c8ef",
+  "generator_sha256": "b322d1c4450a1cfff8d9d70b32b752b91b8eff1529c1be266fc93f924a9cbd16",
+  "simulation_day": "2026-11-18",
+  "timezone": "Asia/Ho_Chi_Minh (+07:00)",
+  "slot_minutes": 15,
+  "eta": 0.9,
+  "ratio_tolerance": 0.02,
+  "ratio_definition": "R = Σ energy_needed_kwh / Σ_slot min(grid_limit_kw, Σ trạm mở cửa min(station_power_kw, Σ kW cổng ACTIVE cùng đầu nối với nhóm xe)) × 0,25 h, tính riêng từng cụm (bãi Hướng B: riêng trạm bãi) trong cửa sổ của hồ sơ.",
+  "assumptions": [
+    "Mọi request là dữ liệu MÔ PHỎNG; SOC đến 10–50 %, mục tiêu 70–100 %, eta 0,90.",
+    "kWh mỗi request ≤ thời gian đỗ × min(max_kw xe, kW cổng); request nằm trọn trong giờ mở cửa.",
+    "max_session_minutes không áp vào kịch bản benchmark (AI Engine không dùng trường này).",
+    "R chỉ đo theo năng lượng; số cổng có thể ràng buộc trước (xem peak_concurrent_requests_by_connector).",
+    "Hot-spot chỉ sinh request ở cụm 1.",
+    "Biểu giá FLAT 2.700 đ/kWh là GIẢ ĐỊNH (A01-1/4 chưa xác minh thực địa)."
+  ],
+  "catalog": {
+    "data/port_cleaned.csv": "23da0c55be3f848ce5c6e506a35737936f1ed92d51cfe087d2a65d444726ce57",
+    "data/charging_station_cleaned.csv": "b005f0cb02f72f8b428d848f1c2609633237f46b66aa981be68447c34c086a3c",
+    "data/tariff_window_cleaned.csv": "b2fe842b217f6703f92456998e921da007b1aa80d1919222584e5e3d81fd15f2",
+    "data/grid_cluster.csv": "a156f2dca20ad7dda82547275d417123f8eef7346561adc25ac621757f5056db",
+    "data/vehicle_model_cleaned.csv": "99f72372bbcad8fd5d057f4bbb7a74490f4a3d6d28db095b99a1b06bd8af2fd2",
+    "data/vehicle_100k.csv": "04780f46dfd779db7a864c3bcedf5a833154b90e3d25275d49a08cfb43ad2686"
+  },
+  "tariff_variants": {
+    "TOU": {
+      "file": "data/tariff_window_cleaned.csv",
+      "sha256": "b2fe842b217f6703f92456998e921da007b1aa80d1919222584e5e3d81fd15f2",
+      "label": "Biểu giá TOU EVN (giờ theo QĐ 963 bản gốc, giá theo QĐ 2892 qua báo chí)"
+    },
+    "FLAT": {
+      "file": "data/benchmark/tariff_flat_2700.csv",
+      "sha256": "e5a05bb448477193136c011eade5ec39838797db54ad0b1f4eea3a75188df94c",
+      "price_vnd_kwh": 2700,
+      "label": "GIẢ ĐỊNH: giá phẳng cho bãi có công tơ một giá"
+    }
+  },
+  "ports_by_cluster": {
+    "1": {
+      "total": 289,
+      "by_connector": {
+        "AC_HOME": 132,
+        "CCS2": 117,
+        "Type2": 40
+      }
+    },
+    "2": {
+      "total": 189,
+      "by_connector": {
+        "AC_HOME": 112,
+        "CCS2": 57,
+        "Type2": 20
+      }
+    }
+  },
+  "throughput": {
+    "file": "data/scenario_10000_requests.csv",
+    "sha256": "4539c0b775632c0a62343fd1b07591946a197e05a2045aea0d2a1b9481c3364a",
+    "purpose": "LLF_THROUGHPUT_ONLY",
+    "note": "Chỉ đo thông lượng, không dùng so chất lượng điều phối."
+  },
+  "scenarios": [
+    {
+      "file": "data/benchmark/overnight_r050_s42.csv",
+      "sha256": "47cea838b8ff9d5554b3de96d9acbd685a509cbf777029b3712d9728eafa40e5",
+      "name": "overnight_r050_s42",
+      "kind": "RATIO_MATRIX",
+      "profile": "OVERNIGHT",
+      "seed": 42,
+      "target_ratio": 0.5,
+      "window_start": "2026-11-18T18:00:00+07:00",
+      "window_end": "2026-11-19T08:00:00+07:00",
+      "request_count": 249,
+      "clusters": {
+        "1": {
+          "target_ratio": 0.5,
+          "actual_ratio": 0.499999,
+          "demand_kwh": 3499.9944,
+          "capacity_kwh": 7000.0,
+          "requests": 142,
+          "requests_by_vehicle_type": {
+            "CAR": 127,
+            "MOTORBIKE": 15
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 16,
+            "CCS2": 126
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26
+          ],
+          "grid_limit_kw": 500.0
+        },
+        "2": {
+          "target_ratio": 0.5,
+          "actual_ratio": 0.5,
+          "demand_kwh": 2449.9983,
+          "capacity_kwh": 4900.0,
+          "requests": 107,
+          "requests_by_vehicle_type": {
+            "CAR": 94,
+            "MOTORBIKE": 13
+          },
+          "ports_by_connector": {
+            "AC_HOME": 112,
+            "CCS2": 57
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 14,
+            "CCS2": 93
+          },
+          "stations": [
+            5,
+            6,
+            9,
+            20,
+            21,
+            22,
+            904
+          ],
+          "grid_limit_kw": 350.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/overnight_r080_s42.csv",
+      "sha256": "bc7cc0ff118ddc942b5e8ae4dfa34272d6311615092a25e4ec0a51236696753b",
+      "name": "overnight_r080_s42",
+      "kind": "RATIO_MATRIX",
+      "profile": "OVERNIGHT",
+      "seed": 42,
+      "target_ratio": 0.8,
+      "window_start": "2026-11-18T18:00:00+07:00",
+      "window_end": "2026-11-19T08:00:00+07:00",
+      "request_count": 396,
+      "clusters": {
+        "1": {
+          "target_ratio": 0.8,
+          "actual_ratio": 0.799999,
+          "demand_kwh": 5599.9965,
+          "capacity_kwh": 7000.0,
+          "requests": 229,
+          "requests_by_vehicle_type": {
+            "CAR": 203,
+            "MOTORBIKE": 26
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 31,
+            "CCS2": 198
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26
+          ],
+          "grid_limit_kw": 500.0
+        },
+        "2": {
+          "target_ratio": 0.8,
+          "actual_ratio": 0.799999,
+          "demand_kwh": 3919.9954,
+          "capacity_kwh": 4900.0,
+          "requests": 167,
+          "requests_by_vehicle_type": {
+            "CAR": 157,
+            "MOTORBIKE": 10
+          },
+          "ports_by_connector": {
+            "AC_HOME": 112,
+            "CCS2": 57
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 14,
+            "CCS2": 153
+          },
+          "stations": [
+            5,
+            6,
+            9,
+            20,
+            21,
+            22,
+            904
+          ],
+          "grid_limit_kw": 350.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/overnight_r100_s42.csv",
+      "sha256": "a3c32f59d1fc0d87b53bbdd0470e14db080be59395c4f02eeda1dc4136224178",
+      "name": "overnight_r100_s42",
+      "kind": "RATIO_MATRIX",
+      "profile": "OVERNIGHT",
+      "seed": 42,
+      "target_ratio": 1.0,
+      "window_start": "2026-11-18T18:00:00+07:00",
+      "window_end": "2026-11-19T08:00:00+07:00",
+      "request_count": 480,
+      "clusters": {
+        "1": {
+          "target_ratio": 1.0,
+          "actual_ratio": 1.0,
+          "demand_kwh": 6999.9971,
+          "capacity_kwh": 7000.0,
+          "requests": 286,
+          "requests_by_vehicle_type": {
+            "CAR": 251,
+            "MOTORBIKE": 35
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 42,
+            "CCS2": 244
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26
+          ],
+          "grid_limit_kw": 500.0
+        },
+        "2": {
+          "target_ratio": 1.0,
+          "actual_ratio": 0.999999,
+          "demand_kwh": 4899.9975,
+          "capacity_kwh": 4900.0,
+          "requests": 194,
+          "requests_by_vehicle_type": {
+            "CAR": 188,
+            "MOTORBIKE": 6
+          },
+          "ports_by_connector": {
+            "AC_HOME": 112,
+            "CCS2": 57
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 11,
+            "CCS2": 183
+          },
+          "stations": [
+            5,
+            6,
+            9,
+            20,
+            21,
+            22,
+            904
+          ],
+          "grid_limit_kw": 350.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/overnight_r120_s42.csv",
+      "sha256": "4af15c431f00836658cde355567540de4940248c6e20efe10c79d6992781f08c",
+      "name": "overnight_r120_s42",
+      "kind": "RATIO_MATRIX",
+      "profile": "OVERNIGHT",
+      "seed": 42,
+      "target_ratio": 1.2,
+      "window_start": "2026-11-18T18:00:00+07:00",
+      "window_end": "2026-11-19T08:00:00+07:00",
+      "request_count": 586,
+      "clusters": {
+        "1": {
+          "target_ratio": 1.2,
+          "actual_ratio": 1.199999,
+          "demand_kwh": 8399.9938,
+          "capacity_kwh": 7000.0,
+          "requests": 344,
+          "requests_by_vehicle_type": {
+            "CAR": 302,
+            "MOTORBIKE": 42
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 50,
+            "CCS2": 294
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26
+          ],
+          "grid_limit_kw": 500.0
+        },
+        "2": {
+          "target_ratio": 1.2,
+          "actual_ratio": 1.199999,
+          "demand_kwh": 5879.9973,
+          "capacity_kwh": 4900.0,
+          "requests": 242,
+          "requests_by_vehicle_type": {
+            "CAR": 231,
+            "MOTORBIKE": 11
+          },
+          "ports_by_connector": {
+            "AC_HOME": 112,
+            "CCS2": 57
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 17,
+            "CCS2": 225
+          },
+          "stations": [
+            5,
+            6,
+            9,
+            20,
+            21,
+            22,
+            904
+          ],
+          "grid_limit_kw": 350.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/workplace_r050_s42.csv",
+      "sha256": "2c1a73a322512f8799474f4a8025588926482339f2ca2f27d2258607e6b03834",
+      "name": "workplace_r050_s42",
+      "kind": "RATIO_MATRIX",
+      "profile": "WORKPLACE",
+      "seed": 42,
+      "target_ratio": 0.5,
+      "window_start": "2026-11-18T07:00:00+07:00",
+      "window_end": "2026-11-18T18:00:00+07:00",
+      "request_count": 182,
+      "clusters": {
+        "1": {
+          "target_ratio": 0.5,
+          "actual_ratio": 0.499998,
+          "demand_kwh": 2749.9911,
+          "capacity_kwh": 5500.0,
+          "requests": 110,
+          "requests_by_vehicle_type": {
+            "CAR": 98,
+            "MOTORBIKE": 12
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 13,
+            "CCS2": 97
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26,
+            901,
+            902
+          ],
+          "grid_limit_kw": 500.0
+        },
+        "2": {
+          "target_ratio": 0.5,
+          "actual_ratio": 0.499999,
+          "demand_kwh": 1924.9978,
+          "capacity_kwh": 3850.0,
+          "requests": 72,
+          "requests_by_vehicle_type": {
+            "CAR": 65,
+            "MOTORBIKE": 7
+          },
+          "ports_by_connector": {
+            "AC_HOME": 112,
+            "CCS2": 57
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 10,
+            "CCS2": 62
+          },
+          "stations": [
+            5,
+            6,
+            9,
+            20,
+            21,
+            22,
+            903,
+            904
+          ],
+          "grid_limit_kw": 350.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/workplace_r080_s42.csv",
+      "sha256": "ebbaaad9e4760548c8c143a63f14a802daf9d47155f311a23ffc7b3b6d57bec2",
+      "name": "workplace_r080_s42",
+      "kind": "RATIO_MATRIX",
+      "profile": "WORKPLACE",
+      "seed": 42,
+      "target_ratio": 0.8,
+      "window_start": "2026-11-18T07:00:00+07:00",
+      "window_end": "2026-11-18T18:00:00+07:00",
+      "request_count": 310,
+      "clusters": {
+        "1": {
+          "target_ratio": 0.8,
+          "actual_ratio": 0.799999,
+          "demand_kwh": 4399.9956,
+          "capacity_kwh": 5500.0,
+          "requests": 179,
+          "requests_by_vehicle_type": {
+            "CAR": 159,
+            "MOTORBIKE": 20
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 25,
+            "CCS2": 154
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26,
+            901,
+            902
+          ],
+          "grid_limit_kw": 500.0
+        },
+        "2": {
+          "target_ratio": 0.8,
+          "actual_ratio": 0.799975,
+          "demand_kwh": 3079.9029,
+          "capacity_kwh": 3850.0,
+          "requests": 131,
+          "requests_by_vehicle_type": {
+            "CAR": 109,
+            "MOTORBIKE": 22
+          },
+          "ports_by_connector": {
+            "AC_HOME": 112,
+            "CCS2": 57
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 26,
+            "CCS2": 105
+          },
+          "stations": [
+            5,
+            6,
+            9,
+            20,
+            21,
+            22,
+            903,
+            904
+          ],
+          "grid_limit_kw": 350.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/workplace_r100_s42.csv",
+      "sha256": "fa3daef38c5b0381e096a7aebc5a6f805af4475d03424ef95e222bed9d95bf28",
+      "name": "workplace_r100_s42",
+      "kind": "RATIO_MATRIX",
+      "profile": "WORKPLACE",
+      "seed": 42,
+      "target_ratio": 1.0,
+      "window_start": "2026-11-18T07:00:00+07:00",
+      "window_end": "2026-11-18T18:00:00+07:00",
+      "request_count": 389,
+      "clusters": {
+        "1": {
+          "target_ratio": 1.0,
+          "actual_ratio": 1.0,
+          "demand_kwh": 5499.9977,
+          "capacity_kwh": 5500.0,
+          "requests": 228,
+          "requests_by_vehicle_type": {
+            "CAR": 199,
+            "MOTORBIKE": 29
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 35,
+            "CCS2": 193
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26,
+            901,
+            902
+          ],
+          "grid_limit_kw": 500.0
+        },
+        "2": {
+          "target_ratio": 1.0,
+          "actual_ratio": 1.0,
+          "demand_kwh": 3849.9981,
+          "capacity_kwh": 3850.0,
+          "requests": 161,
+          "requests_by_vehicle_type": {
+            "CAR": 141,
+            "MOTORBIKE": 20
+          },
+          "ports_by_connector": {
+            "AC_HOME": 112,
+            "CCS2": 57
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 25,
+            "CCS2": 136
+          },
+          "stations": [
+            5,
+            6,
+            9,
+            20,
+            21,
+            22,
+            903,
+            904
+          ],
+          "grid_limit_kw": 350.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/workplace_r120_s42.csv",
+      "sha256": "094c3c87f80a7c504a0a69b2f6af4660e0d3149ec051a7b3ccddbfaed556b8b4",
+      "name": "workplace_r120_s42",
+      "kind": "RATIO_MATRIX",
+      "profile": "WORKPLACE",
+      "seed": 42,
+      "target_ratio": 1.2,
+      "window_start": "2026-11-18T07:00:00+07:00",
+      "window_end": "2026-11-18T18:00:00+07:00",
+      "request_count": 454,
+      "clusters": {
+        "1": {
+          "target_ratio": 1.2,
+          "actual_ratio": 1.2,
+          "demand_kwh": 6599.9974,
+          "capacity_kwh": 5500.0,
+          "requests": 272,
+          "requests_by_vehicle_type": {
+            "CAR": 237,
+            "MOTORBIKE": 35
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 41,
+            "CCS2": 231
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26,
+            901,
+            902
+          ],
+          "grid_limit_kw": 500.0
+        },
+        "2": {
+          "target_ratio": 1.2,
+          "actual_ratio": 1.2,
+          "demand_kwh": 4619.9996,
+          "capacity_kwh": 3850.0,
+          "requests": 182,
+          "requests_by_vehicle_type": {
+            "CAR": 166,
+            "MOTORBIKE": 16
+          },
+          "ports_by_connector": {
+            "AC_HOME": 112,
+            "CCS2": 57
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 21,
+            "CCS2": 161
+          },
+          "stations": [
+            5,
+            6,
+            9,
+            20,
+            21,
+            22,
+            903,
+            904
+          ],
+          "grid_limit_kw": 350.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/hotspot_r050_s42.csv",
+      "sha256": "cf4089e8dcfc0ba179903163432c2d34e25cbb6b18c66a8fba7ed5b9e8a08606",
+      "name": "hotspot_r050_s42",
+      "kind": "RATIO_MATRIX",
+      "profile": "HOTSPOT",
+      "seed": 42,
+      "target_ratio": 0.5,
+      "window_start": "2026-11-18T17:00:00+07:00",
+      "window_end": "2026-11-18T23:00:00+07:00",
+      "request_count": 60,
+      "clusters": {
+        "1": {
+          "target_ratio": 0.5,
+          "actual_ratio": 0.5,
+          "demand_kwh": 1499.9998,
+          "capacity_kwh": 3000.0,
+          "requests": 60,
+          "requests_by_vehicle_type": {
+            "CAR": 53,
+            "MOTORBIKE": 7
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 4,
+            "CCS2": 31
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26,
+            902
+          ],
+          "grid_limit_kw": 500.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/hotspot_r080_s42.csv",
+      "sha256": "e527823b9df1e8c022281f422919f9a6a698659e99152a2d9795f6c4a7d75c4b",
+      "name": "hotspot_r080_s42",
+      "kind": "RATIO_MATRIX",
+      "profile": "HOTSPOT",
+      "seed": 42,
+      "target_ratio": 0.8,
+      "window_start": "2026-11-18T17:00:00+07:00",
+      "window_end": "2026-11-18T23:00:00+07:00",
+      "request_count": 94,
+      "clusters": {
+        "1": {
+          "target_ratio": 0.8,
+          "actual_ratio": 0.799999,
+          "demand_kwh": 2399.9963,
+          "capacity_kwh": 3000.0,
+          "requests": 94,
+          "requests_by_vehicle_type": {
+            "CAR": 82,
+            "MOTORBIKE": 12
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 9,
+            "CCS2": 50
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26,
+            901,
+            902
+          ],
+          "grid_limit_kw": 500.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/hotspot_r100_s42.csv",
+      "sha256": "17ac6457377319bb46f4057068629445d8c8b0e768352909f051ae9346e7b976",
+      "name": "hotspot_r100_s42",
+      "kind": "RATIO_MATRIX",
+      "profile": "HOTSPOT",
+      "seed": 42,
+      "target_ratio": 1.0,
+      "window_start": "2026-11-18T17:00:00+07:00",
+      "window_end": "2026-11-18T23:00:00+07:00",
+      "request_count": 119,
+      "clusters": {
+        "1": {
+          "target_ratio": 1.0,
+          "actual_ratio": 0.999998,
+          "demand_kwh": 2999.9936,
+          "capacity_kwh": 3000.0,
+          "requests": 119,
+          "requests_by_vehicle_type": {
+            "CAR": 104,
+            "MOTORBIKE": 15
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 12,
+            "CCS2": 66
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26,
+            901,
+            902
+          ],
+          "grid_limit_kw": 500.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/hotspot_r120_s42.csv",
+      "sha256": "b1f46c20105c856e9225b31a67e7195dde654c903e97ebfccff66696c950b5a4",
+      "name": "hotspot_r120_s42",
+      "kind": "RATIO_MATRIX",
+      "profile": "HOTSPOT",
+      "seed": 42,
+      "target_ratio": 1.2,
+      "window_start": "2026-11-18T17:00:00+07:00",
+      "window_end": "2026-11-18T23:00:00+07:00",
+      "request_count": 141,
+      "clusters": {
+        "1": {
+          "target_ratio": 1.2,
+          "actual_ratio": 1.199999,
+          "demand_kwh": 3599.9961,
+          "capacity_kwh": 3000.0,
+          "requests": 141,
+          "requests_by_vehicle_type": {
+            "CAR": 126,
+            "MOTORBIKE": 15
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 12,
+            "CCS2": 81
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26,
+            901,
+            902
+          ],
+          "grid_limit_kw": 500.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/overnight_r100_s43.csv",
+      "sha256": "7c7c6b282a164169198019c233aa7318942f423c95eabdeade00a52941b8f8b1",
+      "name": "overnight_r100_s43",
+      "kind": "SEED_REPEAT",
+      "profile": "OVERNIGHT",
+      "seed": 43,
+      "target_ratio": 1.0,
+      "window_start": "2026-11-18T18:00:00+07:00",
+      "window_end": "2026-11-19T08:00:00+07:00",
+      "request_count": 501,
+      "clusters": {
+        "1": {
+          "target_ratio": 1.0,
+          "actual_ratio": 1.0,
+          "demand_kwh": 6999.9965,
+          "capacity_kwh": 7000.0,
+          "requests": 303,
+          "requests_by_vehicle_type": {
+            "CAR": 268,
+            "MOTORBIKE": 35
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 46,
+            "CCS2": 257
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26
+          ],
+          "grid_limit_kw": 500.0
+        },
+        "2": {
+          "target_ratio": 1.0,
+          "actual_ratio": 0.999999,
+          "demand_kwh": 4899.9966,
+          "capacity_kwh": 4900.0,
+          "requests": 198,
+          "requests_by_vehicle_type": {
+            "CAR": 182,
+            "MOTORBIKE": 16
+          },
+          "ports_by_connector": {
+            "AC_HOME": 112,
+            "CCS2": 57
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 21,
+            "CCS2": 177
+          },
+          "stations": [
+            5,
+            6,
+            9,
+            20,
+            21,
+            22,
+            904
+          ],
+          "grid_limit_kw": 350.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/overnight_r100_s44.csv",
+      "sha256": "17f1806325162c569e430260c8957e905e536585bd0b033dfa4d74b30702c7a5",
+      "name": "overnight_r100_s44",
+      "kind": "SEED_REPEAT",
+      "profile": "OVERNIGHT",
+      "seed": 44,
+      "target_ratio": 1.0,
+      "window_start": "2026-11-18T18:00:00+07:00",
+      "window_end": "2026-11-19T08:00:00+07:00",
+      "request_count": 484,
+      "clusters": {
+        "1": {
+          "target_ratio": 1.0,
+          "actual_ratio": 0.999999,
+          "demand_kwh": 6999.9956,
+          "capacity_kwh": 7000.0,
+          "requests": 289,
+          "requests_by_vehicle_type": {
+            "CAR": 266,
+            "MOTORBIKE": 23
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 32,
+            "CCS2": 257
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26
+          ],
+          "grid_limit_kw": 500.0
+        },
+        "2": {
+          "target_ratio": 1.0,
+          "actual_ratio": 0.999999,
+          "demand_kwh": 4899.9971,
+          "capacity_kwh": 4900.0,
+          "requests": 195,
+          "requests_by_vehicle_type": {
+            "CAR": 181,
+            "MOTORBIKE": 14
+          },
+          "ports_by_connector": {
+            "AC_HOME": 112,
+            "CCS2": 57
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 18,
+            "CCS2": 177
+          },
+          "stations": [
+            5,
+            6,
+            9,
+            20,
+            21,
+            22,
+            904
+          ],
+          "grid_limit_kw": 350.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/workplace_r100_s43.csv",
+      "sha256": "abaac33a9e3fc4765aba8dedb8f5cb91298432e869ea84ed1a02173db748c709",
+      "name": "workplace_r100_s43",
+      "kind": "SEED_REPEAT",
+      "profile": "WORKPLACE",
+      "seed": 43,
+      "target_ratio": 1.0,
+      "window_start": "2026-11-18T07:00:00+07:00",
+      "window_end": "2026-11-18T18:00:00+07:00",
+      "request_count": 407,
+      "clusters": {
+        "1": {
+          "target_ratio": 1.0,
+          "actual_ratio": 1.0,
+          "demand_kwh": 5499.9999,
+          "capacity_kwh": 5500.0,
+          "requests": 238,
+          "requests_by_vehicle_type": {
+            "CAR": 219,
+            "MOTORBIKE": 19
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 25,
+            "CCS2": 213
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26,
+            901,
+            902
+          ],
+          "grid_limit_kw": 500.0
+        },
+        "2": {
+          "target_ratio": 1.0,
+          "actual_ratio": 1.0,
+          "demand_kwh": 3849.9983,
+          "capacity_kwh": 3850.0,
+          "requests": 169,
+          "requests_by_vehicle_type": {
+            "CAR": 149,
+            "MOTORBIKE": 20
+          },
+          "ports_by_connector": {
+            "AC_HOME": 112,
+            "CCS2": 57
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 23,
+            "CCS2": 146
+          },
+          "stations": [
+            5,
+            6,
+            9,
+            20,
+            21,
+            22,
+            903,
+            904
+          ],
+          "grid_limit_kw": 350.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/workplace_r100_s44.csv",
+      "sha256": "17c1718321d8a0a568d143d4259e776512221f77669cdfb8aadd22b9f6b167ac",
+      "name": "workplace_r100_s44",
+      "kind": "SEED_REPEAT",
+      "profile": "WORKPLACE",
+      "seed": 44,
+      "target_ratio": 1.0,
+      "window_start": "2026-11-18T07:00:00+07:00",
+      "window_end": "2026-11-18T18:00:00+07:00",
+      "request_count": 374,
+      "clusters": {
+        "1": {
+          "target_ratio": 1.0,
+          "actual_ratio": 0.999999,
+          "demand_kwh": 5499.9969,
+          "capacity_kwh": 5500.0,
+          "requests": 220,
+          "requests_by_vehicle_type": {
+            "CAR": 203,
+            "MOTORBIKE": 17
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 28,
+            "CCS2": 192
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26,
+            901,
+            902
+          ],
+          "grid_limit_kw": 500.0
+        },
+        "2": {
+          "target_ratio": 1.0,
+          "actual_ratio": 0.999957,
+          "demand_kwh": 3849.8348,
+          "capacity_kwh": 3850.0,
+          "requests": 154,
+          "requests_by_vehicle_type": {
+            "CAR": 144,
+            "MOTORBIKE": 10
+          },
+          "ports_by_connector": {
+            "AC_HOME": 112,
+            "CCS2": 57
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 17,
+            "CCS2": 137
+          },
+          "stations": [
+            5,
+            6,
+            9,
+            20,
+            21,
+            22,
+            903,
+            904
+          ],
+          "grid_limit_kw": 350.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/hotspot_r100_s43.csv",
+      "sha256": "cbbe3f74212404ef05bb16c78546feb22fc39af8bb1c5025a640982fbbe0eac5",
+      "name": "hotspot_r100_s43",
+      "kind": "SEED_REPEAT",
+      "profile": "HOTSPOT",
+      "seed": 43,
+      "target_ratio": 1.0,
+      "window_start": "2026-11-18T17:00:00+07:00",
+      "window_end": "2026-11-18T23:00:00+07:00",
+      "request_count": 131,
+      "clusters": {
+        "1": {
+          "target_ratio": 1.0,
+          "actual_ratio": 0.999998,
+          "demand_kwh": 2999.9953,
+          "capacity_kwh": 3000.0,
+          "requests": 131,
+          "requests_by_vehicle_type": {
+            "CAR": 116,
+            "MOTORBIKE": 15
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 15,
+            "CCS2": 67
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26,
+            901,
+            902
+          ],
+          "grid_limit_kw": 500.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/hotspot_r100_s44.csv",
+      "sha256": "fc741a2dee9a9a291eb83fd4622fcf0fb555d13e091a79d5bc0dc01bcdb0f9a2",
+      "name": "hotspot_r100_s44",
+      "kind": "SEED_REPEAT",
+      "profile": "HOTSPOT",
+      "seed": 44,
+      "target_ratio": 1.0,
+      "window_start": "2026-11-18T17:00:00+07:00",
+      "window_end": "2026-11-18T23:00:00+07:00",
+      "request_count": 135,
+      "clusters": {
+        "1": {
+          "target_ratio": 1.0,
+          "actual_ratio": 0.999999,
+          "demand_kwh": 2999.9967,
+          "capacity_kwh": 3000.0,
+          "requests": 135,
+          "requests_by_vehicle_type": {
+            "CAR": 118,
+            "MOTORBIKE": 17
+          },
+          "ports_by_connector": {
+            "AC_HOME": 132,
+            "CCS2": 117
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 15,
+            "CCS2": 77
+          },
+          "stations": [
+            2,
+            3,
+            8,
+            11,
+            12,
+            13,
+            14,
+            15,
+            26,
+            901,
+            902
+          ],
+          "grid_limit_kw": 500.0
+        }
+      }
+    },
+    {
+      "file": "data/benchmark/lot901_workplace_r080_s42.csv",
+      "sha256": "7727e186956a623dc86658198954f7e87031e1ff27bc539e4bb18f5261ca3558",
+      "name": "lot901_workplace_r080_s42",
+      "kind": "LOT_HUONG_B",
+      "profile": "WORKPLACE",
+      "seed": 42,
+      "target_ratio": 0.8,
+      "window_start": "2026-11-18T07:00:00+07:00",
+      "window_end": "2026-11-18T18:00:00+07:00",
+      "request_count": 62,
+      "clusters": {
+        "1": {
+          "target_ratio": 0.8,
+          "actual_ratio": 0.799996,
+          "demand_kwh": 703.9962,
+          "capacity_kwh": 880.0,
+          "requests": 62,
+          "requests_by_vehicle_type": {
+            "CAR": 17,
+            "MOTORBIKE": 45
+          },
+          "ports_by_connector": {
+            "AC_HOME": 40,
+            "Type2": 16
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 46,
+            "Type2": 16
+          },
+          "stations": [
+            901
+          ],
+          "grid_limit_kw": 500.0
+        }
+      },
+      "lot_station_id": 901,
+      "vehicle_mix": "Ô tô : xe máy theo tỷ lệ số cổng Type2 : AC_HOME của bãi; ô tô CCS2 sạc AC qua cổng Type2 với max_ac_kw của hãng (mẫu không công bố max_ac_kw bị loại)."
+    },
+    {
+      "file": "data/benchmark/lot901_workplace_r100_s42.csv",
+      "sha256": "5874e5e0340d9d8acabc90bec71ced0734960b81650bd0fb1ee30577d4991f84",
+      "name": "lot901_workplace_r100_s42",
+      "kind": "LOT_HUONG_B",
+      "profile": "WORKPLACE",
+      "seed": 42,
+      "target_ratio": 1.0,
+      "window_start": "2026-11-18T07:00:00+07:00",
+      "window_end": "2026-11-18T18:00:00+07:00",
+      "request_count": 79,
+      "clusters": {
+        "1": {
+          "target_ratio": 1.0,
+          "actual_ratio": 0.99998,
+          "demand_kwh": 879.9826,
+          "capacity_kwh": 880.0,
+          "requests": 79,
+          "requests_by_vehicle_type": {
+            "CAR": 21,
+            "MOTORBIKE": 58
+          },
+          "ports_by_connector": {
+            "AC_HOME": 40,
+            "Type2": 16
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 59,
+            "Type2": 20
+          },
+          "stations": [
+            901
+          ],
+          "grid_limit_kw": 500.0
+        }
+      },
+      "lot_station_id": 901,
+      "vehicle_mix": "Ô tô : xe máy theo tỷ lệ số cổng Type2 : AC_HOME của bãi; ô tô CCS2 sạc AC qua cổng Type2 với max_ac_kw của hãng (mẫu không công bố max_ac_kw bị loại)."
+    },
+    {
+      "file": "data/benchmark/lot904_overnight_r080_s42.csv",
+      "sha256": "801bfa4cc4a3880ceb58bb7a32b36f939985f8c3c0fdbbc243b2fe3b7268d595",
+      "name": "lot904_overnight_r080_s42",
+      "kind": "LOT_HUONG_B",
+      "profile": "OVERNIGHT",
+      "seed": 42,
+      "target_ratio": 0.8,
+      "window_start": "2026-11-18T18:00:00+07:00",
+      "window_end": "2026-11-19T08:00:00+07:00",
+      "request_count": 47,
+      "clusters": {
+        "2": {
+          "target_ratio": 0.8,
+          "actual_ratio": 0.799986,
+          "demand_kwh": 559.9905,
+          "capacity_kwh": 700.0,
+          "requests": 47,
+          "requests_by_vehicle_type": {
+            "CAR": 13,
+            "MOTORBIKE": 34
+          },
+          "ports_by_connector": {
+            "AC_HOME": 30,
+            "Type2": 12
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 35,
+            "Type2": 12
+          },
+          "stations": [
+            904
+          ],
+          "grid_limit_kw": 350.0
+        }
+      },
+      "lot_station_id": 904,
+      "vehicle_mix": "Ô tô : xe máy theo tỷ lệ số cổng Type2 : AC_HOME của bãi; ô tô CCS2 sạc AC qua cổng Type2 với max_ac_kw của hãng (mẫu không công bố max_ac_kw bị loại)."
+    },
+    {
+      "file": "data/benchmark/lot904_overnight_r100_s42.csv",
+      "sha256": "ea4ac51e54de77e8037649126c0b378306ecd593ee4279fab2d8aabef9c361d6",
+      "name": "lot904_overnight_r100_s42",
+      "kind": "LOT_HUONG_B",
+      "profile": "OVERNIGHT",
+      "seed": 42,
+      "target_ratio": 1.0,
+      "window_start": "2026-11-18T18:00:00+07:00",
+      "window_end": "2026-11-19T08:00:00+07:00",
+      "request_count": 58,
+      "clusters": {
+        "2": {
+          "target_ratio": 1.0,
+          "actual_ratio": 0.999989,
+          "demand_kwh": 699.9926,
+          "capacity_kwh": 700.0,
+          "requests": 58,
+          "requests_by_vehicle_type": {
+            "CAR": 17,
+            "MOTORBIKE": 41
+          },
+          "ports_by_connector": {
+            "AC_HOME": 30,
+            "Type2": 12
+          },
+          "peak_concurrent_requests_by_connector": {
+            "AC_HOME": 42,
+            "Type2": 16
+          },
+          "stations": [
+            904
+          ],
+          "grid_limit_kw": 350.0
+        }
+      },
+      "lot_station_id": 904,
+      "vehicle_mix": "Ô tô : xe máy theo tỷ lệ số cổng Type2 : AC_HOME của bãi; ô tô CCS2 sạc AC qua cổng Type2 với max_ac_kw của hãng (mẫu không công bố max_ac_kw bị loại)."
+    }
+  ]
+}
