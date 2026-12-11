@@ -151,7 +151,8 @@ def store_training(cursor: Any, cluster_id: int, result: ForecastTrainResponse, 
 
 
 def run_forecast(cluster_id: int, *, horizon_hours: int = 24, model: ForecastModel = ForecastModel.BEST,
-                 include_simulated: bool = False, now: datetime | None = None) -> dict[str, Any]:
+                 include_simulated: bool = False, now: datetime | None = None,
+                 history_hours: int = HISTORY_HOURS) -> dict[str, Any]:
     """Đọc lịch sử, gọi /ai/forecast, lưu kết quả; trả JSON tương thích ForecastResponse kèm model_id."""
     label = data_label(include_simulated)
     connection = connect()
@@ -159,7 +160,7 @@ def run_forecast(cluster_id: int, *, horizon_hours: int = 24, model: ForecastMod
         with connection:
             with dict_cursor(connection) as cursor:
                 history = checkin_history(cursor, cluster_id, now or datetime.now(VN),
-                                          include_simulated=include_simulated)
+                                          include_simulated=include_simulated, hours=history_hours)
                 if not history:
                     raise NoHistoryError("Cụm chưa có lịch sử check-in để dự báo.")
                 request = ForecastRequest(cluster_id=str(cluster_id), history=_history_json(history),
@@ -178,7 +179,8 @@ def run_forecast(cluster_id: int, *, horizon_hours: int = 24, model: ForecastMod
 
 
 def run_training(cluster_id: int, *, models: list[ForecastModel] | None = None,
-                 include_simulated: bool = False, now: datetime | None = None) -> dict[str, Any]:
+                 include_simulated: bool = False, now: datetime | None = None,
+                 history_hours: int = HISTORY_HOURS) -> dict[str, Any]:
     """Đọc lịch sử, gọi /ai/forecast/train, lưu metrics MAE/RMSE của từng model."""
     label = data_label(include_simulated)
     connection = connect()
@@ -186,7 +188,7 @@ def run_training(cluster_id: int, *, models: list[ForecastModel] | None = None,
         with connection:
             with dict_cursor(connection) as cursor:
                 history = checkin_history(cursor, cluster_id, now or datetime.now(VN),
-                                          include_simulated=include_simulated)
+                                          include_simulated=include_simulated, hours=history_hours)
                 if len(history) < 2:
                     raise NoHistoryError("Cần ít nhất 2 giờ lịch sử check-in để huấn luyện.")
                 payload = {"cluster_id": str(cluster_id), "history": _history_json(history),
@@ -212,6 +214,11 @@ def _active_clusters() -> list[int]:
         connection.close()
 
 
+def _aware_datetime(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=VN)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Huấn luyện / dự báo nhu cầu sạc theo cụm.")
     target = parser.add_mutually_exclusive_group(required=True)
@@ -220,15 +227,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--train", action="store_true", help="Huấn luyện lại thay vì dự báo")
     parser.add_argument("--horizon", type=int, default=24)
     parser.add_argument("--include-simulated", action="store_true", help="Dùng cả phiên mô phỏng (nhãn SIMULATED)")
+    parser.add_argument("--history-days", type=int, default=HISTORY_HOURS // 24,
+                        help="Số ngày lịch sử check-in đọc từ DB (mặc định 28)")
+    parser.add_argument("--now", type=_aware_datetime, default=None,
+                        help="Mốc kết thúc lịch sử (ISO 8601, mặc định bây giờ) để huấn luyện tái lập được")
     args = parser.parse_args(argv)
+    if args.history_days < 1:
+        parser.error("--history-days phải ≥ 1")
+    options = {"include_simulated": args.include_simulated, "now": args.now,
+               "history_hours": args.history_days * 24}
     failures = 0
     for cluster in ([args.cluster] if args.cluster else _active_clusters()):
         try:
             if args.train:
-                out = run_training(cluster, include_simulated=args.include_simulated)
-                print(f"cụm {cluster}: huấn luyện {out['trained_hours']} giờ, tốt nhất {out['best_model']}")
+                out = run_training(cluster, **options)
+                metrics = "; ".join(
+                    f"{item['model']} MAE {item['metrics'].get('mae', float('nan')):.3f} "
+                    f"RMSE {item['metrics'].get('rmse', float('nan')):.3f}"
+                    for item in out["results"]
+                )
+                print(f"cụm {cluster}: huấn luyện {out['trained_hours']} giờ ({out['data_label']}), "
+                      f"tốt nhất {out['best_model']}; {metrics}")
             else:
-                out = run_forecast(cluster, horizon_hours=args.horizon, include_simulated=args.include_simulated)
+                out = run_forecast(cluster, horizon_hours=args.horizon, **options)
                 print(f"cụm {cluster}: dự báo {out['horizon_hours']} giờ bằng {out['model']} ({out['data_label']})")
         except (NoHistoryError, AIUpstreamError) as exc:
             failures += 1
