@@ -5,6 +5,7 @@ import '../../data/api.dart';
 import '../../widgets/api_content.dart';
 import '../../widgets/common.dart';
 import '../../widgets/portal_data.dart';
+import '../../widgets/source_badge.dart';
 import '../../widgets/web_shell.dart';
 import '../admin/admin_common.dart';
 import 'service_status_dialog.dart';
@@ -155,6 +156,7 @@ class _HostStationsScreenState extends PortalRowsState<HostStationsScreen> {
                       if (expectedBackLabel(station['expected_back_at'])
                           case final eta?)
                         MutedText(eta),
+                      StationSources(station),
                       Wrap(spacing: 4, children: _stationActions(station)),
                     ],
                   ),
