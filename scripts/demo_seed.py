@@ -19,6 +19,8 @@ SOURCE_REF = "DEMO_SEED scripts/demo_seed.py – dữ liệu mô phỏng, không
 DEMO_HOSTS = (
     ("host2@sharegrid.vn", "Lê Văn Chủ Trạm 2 (Mô phỏng)", "0901000012"),
     ("host3@sharegrid.vn", "Phạm Thị Chủ Trạm 3 (Mô phỏng)", "0901000013"),
+    # EV-A02: chủ trạm demo thứ tư, nhận trạm Đợt 1 cụm 2 và bãi chung cư mẫu (data/catalog).
+    ("host4@sharegrid.vn", "Hoàng Văn Chủ Trạm 4 (Mô phỏng)", "0901000014"),
 )
 
 # Cổng (port_code, connector_type, control_type, min_kw, max_kw).

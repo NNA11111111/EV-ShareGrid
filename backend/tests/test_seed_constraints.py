@@ -122,6 +122,7 @@ def test_demo_seed_leaves_survey_rows_as_surveyed(seeded_db, db_conn):
     expected = {
         int(row.station_id): (row.status, bool(row.verified))
         for row in stations.itertuples()
+        if row.source_type != "SIMULATED"  # bãi mẫu DEMO_SEED trong CSV (EV-A02)
     }
     survey = _rows(
         db_conn,
