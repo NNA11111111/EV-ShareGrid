@@ -35,22 +35,28 @@ EV ShareGrid là nền tảng **điều phối sạc xe điện và tối ưu l�
 
 ```
 App/Web (USER, HOST, ADMIN)
-   │ HTTP REST (JSON) + SSE/WebSocket hoặc polling có backoff
+   │ HTTP REST (JSON) + SSE GET /notifications/stream (rơi về polling có backoff)
    ▼
 Backend API (stateless, scale ngang, auth JWT/Google, phân quyền, validate, transaction)
-   │ POST /requests → lưu request + outbox_event cùng 1 transaction → trả 202 {request_id, job_id}
+   │ POST /requests → lưu request + outbox_event + gộp vào optimization_job QUEUED của cụm
+   │ cùng 1 transaction → trả 202 {request_id, job_id}; App poll GET /jobs/{job_id}
    ▼
-PostgreSQL + PostGIS (19 bảng) ── outbox relay ──► Broker (Kafka, key = cluster_id)
-                                                     ▼
-                                     optimization_job (coalesce theo cụm, lease/fencing)
-                                                     ▼
-                         AI Engine / Optimizer Worker (Python, FastAPI/worker)
-                         snapshot → LLF warm-start → (Master LP + Station workers) → Validator
-                                                     ▼
-Backend commit (transaction ngắn, advisory lock theo cụm, kiểm tra input_version) → schedule version mới
-                                                     ▼
-                                Notification worker → App/Web
+PostgreSQL + PostGIS (20 bảng) – optimization_job CHÍNH LÀ hàng đợi (không broker)
+   ▼
+Worker (service `worker`, python -m backend.worker; chạy nhiều bản được)
+   claim job bằng FOR UPDATE SKIP LOCKED, lease + fencing token; event lỗi → backoff → thử lại
+   │ POST /ai/optimize (snapshot cụm)
+   ▼
+AI Engine (FastAPI): MILP_MPC (OR-Tools SCIP) / LP (GLOP) → Validator;
+   > DECOMPOSE_THRESHOLD (250 request) hoặc hết ngân sách → LLF, status FALLBACK
+   ▼
+Worker commit (transaction ngắn, advisory lock theo cụm, kiểm tra input_version) → schedule version mới
+   ▼
+notification (trigger pg_notify) → SSE tới App/Web
 ```
+
+- Hàng đợi là PostgreSQL (`backend/jobs.py`, `backend/worker.py`), **không dùng Kafka** (DECISION_LOG D-04). Số job thực ≈ số cụm vì mọi event cùng cụm gộp vào một job QUEUED.
+- Master LP + Station workers (mục 6.3 bước 5–7) là thiết kế đích giai đoạn 4, **chưa có code**.
 
 - App/Web **không** chạy AI, **không** nối thẳng DB, **không** nói chuyện trực tiếp với nhau; mọi thứ qua Backend.
 - AI chỉ **đề xuất** lịch; Backend chịu trách nhiệm quyền, kiểm tra cuối, giao dịch, phản hồi.
@@ -184,11 +190,11 @@ Mẫu: *"Được xếp 10:00–11:15 ở cổng P3 vì giá thấp (2.400 đ/kW
 ### 6.8 Ví dụ tính tay chuẩn (báo cáo mục 16.5)
 Cụm `grid_limit_kw = 3`. S1 cap 4 kW, 2 cổng liên tục 2 kW; S2 cap 2 kW, 2 cổng ON_OFF 1 kW. A (cũ, 1,00 kWh, hạn 18:00), B (mới, 0,50, 17:45), C (cũ, 0,50, 17:30, S2), D (mới, 0,50, 18:00, S2). Giá 17:00–17:15 = 4.000; 17:15–18:00 = 2.000. Lịch: 17:00 C1 kW; 17:15 A2+C1; 17:30 B2+D1; 17:45 A2+D1 → tổng 2,50 kWh, đỉnh 3 kW, chi phí 5.500 VND, mọi deadline đạt.
 
-## 7. Dữ liệu – 19 bảng
+## 7. Dữ liệu – 20 bảng
 
 Quy ước: thời gian `TIMESTAMPTZ` (Asia/Ho_Chi_Minh), slot `[start,end)` căn :00/:15/:30/:45; công suất kW, năng lượng kWh, tiền VND dạng `NUMERIC` (không float); nhãn nguồn `REAL/SURVEY/SIMULATED` + `source_ref` + `verified`.
 
-**Danh mục & tài nguyên (7)**: `grid_cluster` (cluster_id, name, province, timezone, status, h3_index, centroid_lat/lng, boundary, **grid_limit_kw**) · `vehicle_model` (brand, model_name, vehicle_type CAR/MOTORBIKE, connector_type CCS2/Type2/CHAdeMO/AC_HOME, battery_kwh, max_kw, source_type/ref) · `app_user` (role USER/HOST/ADMIN, full_name, email, phone, google_id, reliability_score, status) · `vehicle` (user_id, model_id, plate_number, nickname, default_soc_target, is_default) · `charging_station` (cluster_id, owner_id, name, address, province, supported_vehicle_type, status, lat/lng, open/close_time, is_24h, verified, **station_power_kw**, service_fee_vnd, price_override_vnd_kwh, max_session_minutes, rating, source) · `port` (station_id, port_code unique/trạm, connector_type, control_type, status ACTIVE/MAINTENANCE/OFFLINE, min/max_power_kw) · `tariff_window` (cluster_id, day_type WEEKDAY/WEEKEND/HOLIDAY, band OFF_PEAK/NORMAL/PEAK, start/end_time, price_vnd_kwh, valid_from/to).
+**Danh mục & tài nguyên (7)**: `grid_cluster` (cluster_id, name, province, timezone, status, h3_index, centroid_lat/lng, boundary, **grid_limit_kw**) · `vehicle_model` (brand, model_name, vehicle_type CAR/MOTORBIKE, connector_type CCS2/Type2/CHAdeMO/AC_HOME, battery_kwh, max_kw, source_type/ref) · `app_user` (role USER/HOST/ADMIN, full_name, email, phone, google_id, reliability_score, status) · `vehicle` (user_id, model_id, plate_number, nickname, default_soc_target, is_default) · `charging_station` (cluster_id, owner_id, name, address, province, supported_vehicle_type, status, lat/lng, open/close_time, is_24h, verified, **station_power_kw**, service_fee_vnd, price_override_vnd_kwh, max_session_minutes, rating, source) · `port` (station_id, port_code unique/trạm, connector_type, control_type, status ACTIVE/MAINTENANCE/OFFLINE, min/max_power_kw) · `tariff_window` (cluster_id, day_type MON_SAT/SUNDAY/HOLIDAY/WEEKDAY/WEEKEND, band OFF_PEAK/NORMAL/PEAK, start/end_time, price_vnd_kwh, valid_from/to).
 
 **Vận hành (6)**: `charging_request` (… arrival/departure, soc_now/target, battery_kwh_snapshot, max_kw_snapshot, eta, energy_needed_kwh, shortfall_kwh, priority_weight, status, idempotency_key, scenario_id) · `optimization_run` (job_id, input_version, algorithm, trigger_type, status, code_version, solve_ms, seed, slot_minutes=15, n_requests, weights_json, input_json, kpi_json) · `run_request` (allocated_kwh, shortfall_kwh, expected_soc, estimated_cost_vnd, explanation) · `schedule` (run_id, request_id, port_id, slot_start, power_kw, version, is_active – partial unique index) · `charging_session` (start/end, energy_kwh, soc_start/end, cost_energy/service/total_vnd, stop_reason, status, is_simulated) · `notification` (type, title, body, channel, created/sent/read_at).
 
@@ -196,9 +202,17 @@ Quy ước: thời gian `TIMESTAMPTZ` (Asia/Ho_Chi_Minh), slot `[start,end)` că
 
 **Hạ tầng đồng thời (2)**: `outbox_event` (dedupe_key UNIQUE, payload_json, attempts, status) · `optimization_job` (target_version, status, events_count, attempt_count, lease_expires_at, worker_id).
 
+**Nhật ký (1, bảng thứ 20 – D-09)**: `audit_log` (actor_user_id, actor_role, actor_email, action, entity_type, entity_id, old_value/new_value JSONB, created_at) – mọi thao tác ADMIN/HOST đổi dữ liệu, ghi cùng transaction; đọc qua `GET /admin/audit-logs`.
+
+Ngoài 20 bảng: `schema_migrations` là bảng hạ tầng do runner `python -m backend.migrations` tự tạo để ghi file `database/migrations/NNN_*.sql` đã áp; không phải dữ liệu nghiệp vụ. DB mới nạp `database/schema_19_tables.sql` (tên file giữ nguyên, đã chứa đủ 20 bảng).
+
 Công thức: `energy_needed_kwh = (soc_target − soc_now)/100 × battery_kwh_snapshot / eta` (eta 0,90–0,92). `remaining_kwh = max(0, energy_needed_kwh − energy_kwh)`.
 
-Biểu giá mẫu EVN (cụm 1, WEEKDAY): 00–04 OFF_PEAK 1.600 · 04–09:30 NORMAL 2.400 · 09:30–11:30 PEAK 4.000 · 11:30–17 NORMAL 2.400 · 17–20 PEAK 4.000 · 20–22 NORMAL 2.400 · 22–24 OFF_PEAK 1.600 (đ/kWh; số liệu mẫu, cần đối chiếu biểu giá chính thức).
+Biểu giá chuẩn (D-02): giá bán lẻ riêng cho sạc xe điện theo QĐ 2892/QĐ-BCT & QĐ 963/QĐ-BCT, hiệu lực 01/11/2026, hạ áp, trước VAT, đ/kWh – seed cho cụm demo 1–4 ở `data/tariff_window_cleaned.csv`:
+- `MON_SAT` (T2–T7): 00:00–06:00 OFF_PEAK 1.620 · 06:00–17:30 NORMAL 2.700 · 17:30–22:30 PEAK 4.212 · 22:30–24:00 NORMAL 2.700.
+- `SUNDAY`: 00:00–06:00 OFF_PEAK 1.620 · 06:00–24:00 NORMAL 2.700 (không có cao điểm).
+- Chọn dòng cho một ngày (`backend/tariff_book.py`, nguồn giá duy nhất của backend): ưu tiên MON_SAT/SUNDAY, thiếu thì WEEKDAY/WEEKEND; trong loại ngày lấy bộ `valid_from` mới nhất. `HOLIDAY` lưu được nhưng **chưa được áp** (chưa có lịch ngày lễ).
+- Giá này chỉ áp cho công tơ kinh doanh sạc riêng; mọi màn "tiết kiệm" ghi rõ "so với Sạc ngay". Cấp điện áp tại điểm đo cần xác minh trước khi dùng ngoài demo.
 
 Dữ liệu mẫu: cụm 1 "Hải Châu – Trung tâm" 500 kW, cụm 2 "Sơn Trà – Ven biển" 350 kW (Đà Nẵng); trạm 10 "ShareGrid Bạch Đằng" (22 kW, P1–P4), trạm 11 "ShareGrid Nguyễn Văn Linh" (40 kW, 24h). Mẫu xe: VF 5 Plus, VF e34, VF 8 Eco, Feliz S, BYD Atto 3, Ioniq 5.
 
@@ -210,7 +224,7 @@ Kịch bản: `registry_users = 100.000` (tài khoản) tách bạch với `acti
 
 Báo cáo tách 5 mức tải: 10k tài khoản · 10k phiên đồng thời · 10k booking trong một burst · 10k active charging requests · 10k solver jobs (thường coalesce thành ít job/cụm).
 - API stateless sau load balancer, cache danh mục có TTL, connection pooler, worker tách riêng (optimization, outbox, notification, benchmark), backpressure khi queue đầy.
-- Idempotency key cho booking; outbox + Kafka partition theo `cluster_id`; tối đa 1 job mới nhất/cụm; lease + fencing.
+- Idempotency key cho booking; outbox + hàng đợi `optimization_job` trên PostgreSQL theo `cluster_id` (không Kafka, xem §3); tối đa 1 job mới nhất/cụm; lease + fencing.
 - Kế hoạch test: phiên app/web (RPS, p50/p95/p99), booking burst (ACK latency, outbox lag, queue depth), tối ưu phân tán (solve wall time, coverage), cạnh tranh 1 cụm, độ bền (broker restart, worker chết), tái tối ưu khi đang solve.
 - **Nghiệm thu**: 0 vi phạm trần/cổng, 0 request trùng do retry, 0 request active bị bỏ không giải thích, 0 kết quả stale được commit, 0 event mất.
 - **Chưa có số đo nào chứng minh đạt 10k** – không ghi "đã đạt" khi chưa benchmark.

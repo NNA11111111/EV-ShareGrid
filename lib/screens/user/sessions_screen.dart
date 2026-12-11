@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
@@ -30,29 +32,141 @@ class SessionsScreen extends StatefulWidget {
 class _SessionsScreenState extends State<SessionsScreen> {
   ApiClient get _api => widget.client ?? apiClient;
   late var _requests = _api.role == 'USER' ? _api.getMyRequests() : null;
-  final _checkingIn = <int>{};
+  final _busy = <int>{};
   final _responses = <int, Map<String, dynamic>>{};
+  final _progress = <int, Future<Map<String, dynamic>>>{};
   SessionFilter _filter = SessionFilter.all;
   Object? _error;
+  String? _notice;
+  Timer? _poll;
 
-  Future<void> _checkIn(int id) async {
+  @override
+  void initState() {
+    super.initState();
+    // Progress is a schedule-based estimate; refresh it while charging.
+    _poll = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (_progress.isNotEmpty) setState(_progress.clear);
+    });
+  }
+
+  @override
+  void dispose() {
+    _poll?.cancel();
+    super.dispose();
+  }
+
+  /// The reloaded list is the source of truth; an action response only
+  /// bridges the moment before the list comes back.
+  String _status(Map<String, dynamic> row) {
+    final id = (row['request_id'] as num?)?.toInt();
+    return (row['status'] ?? _responses[id]?['status'] ?? '')
+        .toString()
+        .toUpperCase();
+  }
+
+  Future<void> _act(
+    int id,
+    Future<Map<String, dynamic>> Function() action, {
+    String Function(Map<String, dynamic>)? notice,
+  }) async {
     setState(() {
-      _checkingIn.add(id);
+      _busy.add(id);
       _error = null;
+      _notice = null;
     });
     try {
-      final result = await _api.checkinRequest(id);
-      if (mounted) setState(() => _responses[id] = result);
+      final result = await action();
+      if (mounted) {
+        setState(() {
+          _responses[id] = {...?_responses[id], ...result};
+          _notice = notice?.call(result);
+        });
+      }
     } catch (error) {
       if (mounted) setState(() => _error = error);
     } finally {
       if (mounted) {
         setState(() {
-          _checkingIn.remove(id);
+          _busy.remove(id);
+          _progress.remove(id);
           _requests = _api.role == 'USER' ? _api.getMyRequests() : null;
         });
       }
     }
+  }
+
+  Future<void> _checkIn(int id) => _act(id, () => _api.checkinRequest(id));
+
+  Future<void> _end(int id, {required bool stop}) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(stop ? 'Dừng sạc?' : 'Hoàn tất sạc?'),
+        content: Text(
+          stop
+              ? 'Phiên #$id kết thúc ngay; các slot còn lại được nhả cho xe '
+                    'khác và cụm được tối ưu lại. Không thể hoàn tác.'
+              : 'Phiên #$id được đóng với lượng điện đã nạp tới lúc này. '
+                    'Không thể hoàn tác.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Quay lại'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: Text(stop ? 'Dừng sạc' : 'Hoàn tất sạc'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _act(
+      id,
+      () => stop ? _api.stopRequest(id) : _api.completeRequest(id),
+      notice: (result) => [
+        'Phiên #$id đã kết thúc',
+        if (result['energy_kwh'] case final num kwh)
+          'đã nạp ${vnDec(kwh)} kWh (Mô phỏng)',
+        if (result['job_id'] != null) 'cụm đang được tối ưu lại',
+      ].join(' · '),
+    );
+  }
+
+  Future<void> _reportLate(int id) async {
+    final minutes = await showDialog<int>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: const Text('Báo đến trễ'),
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(24, 0, 24, 8),
+            child: Text(
+              'Giờ đến mới = giờ đã đặt + số phút trễ. Lịch của cụm sẽ được '
+              'tối ưu lại.',
+            ),
+          ),
+          for (final value in const [15, 30, 45, 60])
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(context, value),
+              child: Text('Trễ $value phút'),
+            ),
+        ],
+      ),
+    );
+    if (minutes == null || !mounted) return;
+    await _act(
+      id,
+      () => _api.reportLate(id, delayMinutes: minutes),
+      notice: (result) => [
+        'Đã báo đến trễ #$id',
+        if (DateTime.tryParse(result['arrival_time']?.toString() ?? '')
+            case final arrival?)
+          'giờ đến mới ${formatVietnamTime(arrival)}',
+        if (result['job_id'] != null) 'cụm đang được tối ưu lại',
+      ].join(' · '),
+    );
   }
 
   String _time(Object? value) {
@@ -62,26 +176,8 @@ class _SessionsScreenState extends State<SessionsScreen> {
         : '${formatChargingDate(vietnamWallTime(time))} · ${formatVietnamTime(time)}';
   }
 
-  String _formatVnd(num? value) {
-    if (value == null) return '—';
-    final rounded = value.round();
-    final s = rounded.abs().toString();
-    final buffer = StringBuffer();
-    for (int i = 0; i < s.length; i++) {
-      if (i > 0 && (s.length - i) % 3 == 0) {
-        buffer.write('.');
-      }
-      buffer.write(s[i]);
-    }
-    return '${rounded < 0 ? '-' : ''}${buffer.toString()} đ';
-  }
-
   bool _filterMatches(Map<String, dynamic> row) {
-    final id = (row['request_id'] as num?)?.toInt() ?? 0;
-    final response = _responses[id];
-    final status = (response?['status'] ?? row['status'] ?? '')
-        .toString()
-        .toUpperCase();
+    final status = _status(row);
     return switch (_filter) {
       SessionFilter.all => true,
       SessionFilter.charging => status == 'CHARGING' || status == 'IN_PROGRESS',
@@ -145,6 +241,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
     children: [
       Text('Lịch đặt của tôi', style: AppFonts.display(size: 26)),
       if (_error != null) ApiErrorCard(error: _error!),
+      if (_notice != null) AppCard(child: BoldText(_notice!, size: 13)),
       if (_requests == null)
         const SignInCard('Đăng nhập để xem lịch sạc.')
       else
@@ -251,9 +348,11 @@ class _SessionsScreenState extends State<SessionsScreen> {
   Widget _booking(Map<String, dynamic> row) {
     final id = (row['request_id'] as num).toInt();
     final response = _responses[id];
-    final status = (response?['status'] ?? row['status'] ?? '—').toString();
-    final busy = _checkingIn.contains(id);
+    final status = _status(row);
+    final busy = _busy.contains(id);
     final canCheckIn = status == 'SCHEDULED' || status == 'CONFIRMED';
+    final canReportLate = canCheckIn || status == 'PENDING';
+    final charging = status == 'CHARGING';
     final hasPortOrSession =
         row['port_code'] != null ||
         row['port_id'] != null ||
@@ -278,7 +377,11 @@ class _SessionsScreenState extends State<SessionsScreen> {
                   ),
                 ),
                 const Gap(8),
-                Pill(status, bg: _statusBg(status), fg: _statusFg(status)),
+                Pill(
+                  requestStatusLabel(status),
+                  bg: _statusBg(status),
+                  fg: _statusFg(status),
+                ),
               ],
             ),
             const Gap(10),
@@ -353,7 +456,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                               if (row['energy_needed_kwh'] != null)
                                 'Nhu cầu: ${row['energy_needed_kwh']} kWh',
                               if (row['estimated_cost_vnd'] != null)
-                                'Chi phí: ${_formatVnd(row['estimated_cost_vnd'] as num)}',
+                                'Chi phí: ${formatVnd(row['estimated_cost_vnd'] as num)}',
                             ].join(' · '),
                             style: AppFonts.body(
                               size: 12,
@@ -367,6 +470,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                 ],
               ),
             ),
+            if (charging) ...[const Gap(10), _progressPanel(id)],
             const Gap(12),
             // Hàng 3: Cụm nút hành động căn đều ngang nhau
             Row(
@@ -374,7 +478,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
                 Expanded(
                   child: AppButton(
                     label: 'Xem lịch sạc',
-                    kind: canCheckIn
+                    kind: canCheckIn || charging
                         ? AppButtonKind.outline
                         : AppButtonKind.primary,
                     radius: 999,
@@ -395,9 +499,121 @@ class _SessionsScreenState extends State<SessionsScreen> {
                 ],
               ],
             ),
+            if (charging) ...[
+              const Gap(10),
+              Row(
+                children: [
+                  Expanded(
+                    child: AppButton(
+                      label: 'Dừng sạc',
+                      kind: AppButtonKind.outline,
+                      radius: 999,
+                      fontSize: 13,
+                      onPressed: busy ? null : () => _end(id, stop: true),
+                    ),
+                  ),
+                  const Gap(10),
+                  Expanded(
+                    child: AppButton(
+                      label: 'Hoàn tất sạc',
+                      radius: 999,
+                      fontSize: 13,
+                      onPressed: busy ? null : () => _end(id, stop: false),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+            if (canReportLate)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton.icon(
+                  onPressed: busy ? null : () => _reportLate(id),
+                  icon: const Icon(Icons.schedule_outlined, size: 16),
+                  label: const Text('Báo đến trễ'),
+                ),
+              ),
           ],
         ),
       ),
     );
   }
+
+  /// Live numbers come from `GET /progress`, an estimate from the committed
+  /// schedule (no telemetry), so they always carry the "Mô phỏng" label.
+  Widget _progressPanel(int id) => FutureBuilder<Map<String, dynamic>>(
+    future: _progress.putIfAbsent(id, () => _api.getRequestProgress(id)),
+    builder: (context, snapshot) {
+      if (snapshot.hasError) {
+        return ApiErrorCard(
+          error: snapshot.error!,
+          onRetry: () => setState(() => _progress.remove(id)),
+        );
+      }
+      final progress = snapshot.data;
+      if (progress == null) return const LinearProgressIndicator();
+      final soc = progress['soc_estimated'];
+      final target = progress['soc_target'];
+      final delivered = progress['energy_delivered_kwh'];
+      final minutes = progress['time_remaining_minutes'];
+      return Container(
+        padding: const EdgeInsets.all(10),
+        decoration: BoxDecoration(
+          color: AppColors.sky100,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Expanded(child: BoldText('Tiến độ phiên sạc', size: 13)),
+                if (progress['is_simulated'] != false) Pill.warning('Mô phỏng'),
+              ],
+            ),
+            const Gap(6),
+            if (soc is num)
+              Text(
+                target is num
+                    ? 'Pin ~${soc.round()}% / ${target.round()}%'
+                    : 'Pin ~${soc.round()}%',
+                style: AppFonts.body(size: 13, color: AppColors.navy),
+              ),
+            if (soc is num && target is num && target > 0) ...[
+              const Gap(4),
+              LinearProgressIndicator(
+                value: (soc / target).clamp(0, 1).toDouble(),
+              ),
+            ],
+            const Gap(6),
+            Wrap(
+              spacing: 12,
+              children: [
+                if (delivered is num)
+                  MutedText('Đã nạp ${vnDec(delivered)} kWh', size: 12),
+                if (minutes is num)
+                  MutedText('Còn ${minutes.round()} phút', size: 12),
+                if (progress['port_code'] case final Object port)
+                  MutedText('Cổng $port', size: 12),
+              ],
+            ),
+          ],
+        ),
+      );
+    },
+  );
 }
+
+/// Vietnamese label for a `charging_request.status`.
+String requestStatusLabel(String status) => switch (status.toUpperCase()) {
+  'PENDING' => 'Chờ xếp lịch',
+  'SCHEDULED' => 'Đã xếp lịch',
+  'CONFIRMED' => 'Đã xác nhận',
+  'CHARGING' => 'Đang sạc',
+  'DONE' || 'COMPLETED' => 'Hoàn tất',
+  'CANCELLED' => 'Đã hủy',
+  'FAILED' => 'Thất bại',
+  'NO_SHOW' => 'Không đến',
+  '' => '—',
+  final other => other,
+};

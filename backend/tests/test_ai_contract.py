@@ -4,8 +4,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from backend import tariff_book
 from backend.ai_contract import (
-    _build_tariffs,
     build_cluster_snapshot,
     pick_request_result,
     to_ai_connector,
@@ -46,19 +46,16 @@ def test_tariffs_prefer_evn_on_saturday_and_sunday(day, expected_price):
     ])
     start = datetime(2026, 11, day, 17, 30, tzinfo=TZ)
     end = start + timedelta(hours=5)
-    assert _build_tariffs(cursor, 1, start, end) == [{
-        "start_time": start.isoformat(),
-        "end_time": end.isoformat(),
-        "price_vnd_kwh": expected_price,
-    }]
+    intervals = tariff_book.timeline(cursor, 1, start, end)
+    assert [(i.start, i.end, i.price_vnd_kwh) for i in intervals] == [(start, end, expected_price)]
 
 
 @pytest.mark.parametrize(("day", "expected_price"), [(20, 1600), (21, 2400), (22, 2400)])
 def test_tariffs_fall_back_to_legacy_day_types(day, expected_price):
     cursor = TariffCursor([tariff_row("WEEKDAY", 1600), tariff_row("WEEKEND", 2400)])
     start = datetime(2026, 11, day, 17, 30, tzinfo=TZ)
-    tariffs = _build_tariffs(cursor, 1, start, start + timedelta(hours=1))
-    assert [row["price_vnd_kwh"] for row in tariffs] == [expected_price]
+    intervals = tariff_book.timeline(cursor, 1, start, start + timedelta(hours=1))
+    assert [interval.price_vnd_kwh for interval in intervals] == [expected_price]
 
 
 class SnapshotCursor:
@@ -171,7 +168,7 @@ def test_to_ai_connector_rejects_unknown_name_clearly():
         to_ai_connector("TeslaSuperPlug")
 
 
-def test_build_cluster_snapshot_matches_ai_contract_and_only_freezes_elapsed_slots():
+def test_build_cluster_snapshot_matches_ai_contract_and_freezes_elapsed_and_running_slots():
     cursor = SnapshotCursor()
     now = datetime(2026, 11, 18, 17, 7, tzinfo=TZ)
 
@@ -186,7 +183,8 @@ def test_build_cluster_snapshot_matches_ai_contract_and_only_freezes_elapsed_slo
     assert snapshot["requests"][0]["locked_port_id"] == "20"
     assert snapshot["stations"][0]["ports"][0]["status"] == "ACTIVE"
     assert [slot["slot_start"] for slot in snapshot["previous_schedule"]] == [
-        "2026-11-18T16:45:00+07:00"
+        "2026-11-18T16:45:00+07:00",
+        "2026-11-18T17:00:00+07:00",  # slot 0 đang chạy lúc 17:07 (NEW-N09)
     ]
     assert snapshot["snapshot_time"] == "2026-11-18T17:00:00+07:00"
     assert snapshot["tariffs"][0]["start_time"] == "2026-11-18T17:00:00+07:00"

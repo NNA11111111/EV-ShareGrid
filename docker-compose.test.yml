@@ -1,0 +1,68 @@
+# Harness kiểm thử Python. Chạy qua scripts/test.sh hoặc scripts/test.ps1.
+# Không publish cổng ra host: nhiều worktree chạy song song với tên project khác nhau.
+services:
+  test-db:
+    image: postgis/postgis:15-3.3
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      # Database mẫu: fixture clone thành database sạch cho mỗi test.
+      POSTGRES_DB: ev_sharegrid_template
+    tmpfs:
+      - /var/lib/postgresql/data
+    volumes:
+      - ./database/schema_19_tables.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+    healthcheck:
+      # Kiểm tra qua TCP để không báo sẵn sàng khi initdb còn chạy trên socket nội bộ.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  backend-tests:
+    build:
+      context: ./backend
+      dockerfile: ../docker/test/backend.Dockerfile
+    working_dir: /app
+    volumes:
+      - .:/app:ro
+    environment:
+      TEST_DATABASE_URL: postgresql://postgres:postgres@test-db:5432/postgres
+      TEST_DATABASE_TEMPLATE: ev_sharegrid_template
+      # AI Engine thật (HTTP) cho 9 case kiểm chứng (backend/tests/test_verification_cases.py).
+      TEST_AI_URL: http://ai-engine:8001
+    entrypoint: ["python", "-m", "pytest", "-p", "no:cacheprovider"]
+    command: ["backend/tests", "-q"]
+    depends_on:
+      test-db:
+        condition: service_healthy
+      ai-engine:
+        condition: service_healthy
+
+  # Cùng image với ai-tests, chạy service HTTP như docker-compose.yml (MILP qua OR-Tools).
+  ai-engine:
+    build:
+      context: ./ai_engine
+      dockerfile: ../docker/test/ai_engine.Dockerfile
+    working_dir: /app
+    volumes:
+      - .:/app:ro
+    environment:
+      WORKERS: "1"
+      DEFAULT_TIME_BUDGET_MS: "10000"
+    entrypoint: ["python", "-m", "uvicorn", "ai_engine.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+
+  ai-tests:
+    build:
+      context: ./ai_engine
+      dockerfile: ../docker/test/ai_engine.Dockerfile
+    working_dir: /app
+    volumes:
+      - .:/app:ro
+    entrypoint: ["python", "-m", "pytest", "-p", "no:cacheprovider"]
+    command: ["ai_engine/tests", "-q"]

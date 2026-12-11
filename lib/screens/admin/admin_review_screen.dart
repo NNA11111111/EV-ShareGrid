@@ -4,7 +4,9 @@ import '../../data/api.dart';
 import '../../widgets/common.dart';
 import '../../widgets/portal_data.dart';
 import '../../widgets/web_shell.dart';
+import '../host/host_stations_screen.dart' show stationStatusLabel;
 
+/// A2 – Kiểm duyệt trạm: duyệt, gỡ duyệt, từ chối (PENDING), khóa / mở khóa.
 class AdminReviewScreen extends StatefulWidget {
   const AdminReviewScreen({super.key, this.client});
   final ApiClient? client;
@@ -15,16 +17,73 @@ class AdminReviewScreen extends StatefulWidget {
 
 class _AdminReviewScreenState extends PortalRowsState<AdminReviewScreen> {
   ApiClient get _api => widget.client ?? apiClient;
-  String _status = 'PENDING';
+
+  /// null = every status, including REJECTED and LOCKED.
+  String? _status = 'PENDING';
 
   @override
   Future<List<PortalRow>> loadRows() => _api.getAdminStations(_status);
 
-  Future<void> _verify(PortalRow station, bool value) => perform(
-    () => _api.verifyStation((station['station_id'] as num).toInt(), value),
-    (result) =>
-        'Trạm #${result['station_id']} · ${result['status']} · ${optimizationLabel(result)}',
-  );
+  static int _id(PortalRow station) => (station['station_id'] as num).toInt();
+
+  static String _describe(PortalRow result) {
+    final affected = result['affected_request_ids'];
+    final count = affected is List ? affected.length : 0;
+    final job = result.containsKey('job_id') || result.containsKey('reoptimize')
+        ? ' · ${optimizationLabel(result)}'
+        : '';
+    return 'Trạm #${result['station_id']} · '
+        '${stationStatusLabel('${result['status']}')}'
+        '${count > 0 ? ' · $count yêu cầu bị hủy' : ''}$job';
+  }
+
+  Future<void> _verify(PortalRow station, bool value) =>
+      perform(() => _api.verifyStation(_id(station), value), _describe);
+
+  Future<String?> _askReason(String title) async {
+    final form = await askPortalFields(context, title, const {
+      'reason': PortalField('Lý do'),
+    });
+    return form?['reason'];
+  }
+
+  Future<void> _reject(PortalRow station) async {
+    final reason = await _askReason('Từ chối trạm #${_id(station)}');
+    if (!mounted || reason == null) return;
+    await perform(() => _api.rejectStation(_id(station), reason), _describe);
+  }
+
+  Future<void> _lock(PortalRow station) async {
+    final reason = await _askReason(
+      'Khóa trạm #${_id(station)} · request đã đặt sẽ bị hủy',
+    );
+    if (!mounted || reason == null) return;
+    await perform(() => _api.lockStation(_id(station), reason), _describe);
+  }
+
+  List<Widget> _actions(PortalRow station) {
+    final status = station['status'];
+    final located = station['lat'] != null && station['lng'] != null;
+    Widget action(String label, VoidCallback onTap, {bool primary = false}) =>
+        primary
+        ? FilledButton(onPressed: working ? null : onTap, child: Text(label))
+        : TextButton(onPressed: working ? null : onTap, child: Text(label));
+    return [
+      if (status == 'PENDING' && located)
+        action(
+          'Duyệt & kích hoạt',
+          () => _verify(station, true),
+          primary: true,
+        ),
+      if (status == 'PENDING') action('Từ chối', () => _reject(station)),
+      if (status == 'ACTIVE' && station['verified'] == true)
+        action('Gỡ duyệt · chuyển về chờ duyệt', () => _verify(station, false)),
+      if (status == 'LOCKED')
+        action('Mở khóa', () => _verify(station, true))
+      else
+        action('Khóa trạm', () => _lock(station)),
+    ];
+  }
 
   @override
   Widget build(BuildContext context) => WebShell(
@@ -40,6 +99,7 @@ class _AdminReviewScreenState extends PortalRowsState<AdminReviewScreen> {
           for (final (status, label) in const [
             ('PENDING', 'Chờ duyệt'),
             ('ACTIVE', 'Đang hoạt động'),
+            (null, 'Tất cả'),
           ])
             FilterChip(
               label: Text(label),
@@ -71,7 +131,8 @@ class _AdminReviewScreenState extends PortalRowsState<AdminReviewScreen> {
                         '#${station['station_id']} · ${station['name']}',
                       ),
                       MutedText(
-                        '${station['address']} · Cụm #${station['cluster_id']}',
+                        '${station['address']} · Cụm #${station['cluster_id']} · '
+                        '${stationStatusLabel('${station['status']}')}',
                       ),
                       if (station['lat'] == null || station['lng'] == null)
                         const MutedText('Cần đủ vĩ độ và kinh độ để duyệt.')
@@ -79,22 +140,7 @@ class _AdminReviewScreenState extends PortalRowsState<AdminReviewScreen> {
                         MutedText(
                           'Tọa độ tham khảo · ${station['lat']}, ${station['lng']}',
                         ),
-                      if (_status == 'PENDING' &&
-                          station['lat'] != null &&
-                          station['lng'] != null)
-                        FilledButton(
-                          onPressed: working
-                              ? null
-                              : () => _verify(station, true),
-                          child: const Text('Duyệt & kích hoạt'),
-                        ),
-                      if (_status == 'ACTIVE' && station['verified'] == true)
-                        TextButton(
-                          onPressed: working
-                              ? null
-                              : () => _verify(station, false),
-                          child: const Text('Gỡ duyệt · chuyển về chờ duyệt'),
-                        ),
+                      Wrap(spacing: 8, children: _actions(station)),
                     ],
                   ),
                 ),

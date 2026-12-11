@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -6,7 +7,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import ai_contract
+from backend import ai_contract, reoptimize
 from backend.auth import AuthUser, get_current_user
 from backend.main import app
 from backend.routes import requests as requests_route
@@ -48,7 +49,7 @@ class FakeCursor:
             }
         elif "SELECT s.station_id, s.cluster_id" in normalized:
             self.one = {"station_id": 10, "cluster_id": 7}
-        elif "SELECT request_id FROM charging_request WHERE idempotency_key" in normalized:
+        elif "WHERE user_id = %s AND idempotency_key = %s" in normalized:
             self.one = None
         elif "SELECT request_id FROM charging_request WHERE vehicle_id" in normalized:
             self.one = None
@@ -66,6 +67,8 @@ class FakeCursor:
             self.one = (1,)
         elif "RETURNING job_id" in normalized:
             self.one = (501,)
+        elif "FROM optimization_job" in normalized:
+            self.many = []  # không có lượt tối ưu nào mới hơn
         elif "RETURNING run_id" in normalized:
             self.one = (901,)
         elif "FROM grid_cluster" in normalized:
@@ -216,6 +219,11 @@ def response_body():
     }
 
 
+def skip_booking_rules(monkeypatch):
+    """Bốn điều kiện đặt lịch đọc DB thật; test trên PostgreSQL ở test_booking_validation.py."""
+    monkeypatch.setattr(requests_route, "check_booking", lambda cursor, **kwargs: None)
+
+
 def install_fake_services(monkeypatch, *, timeout=False):
     now = datetime.now(TZ).replace(second=0, microsecond=0)
     arrival = now + timedelta(hours=1)
@@ -224,7 +232,13 @@ def install_fake_services(monkeypatch, *, timeout=False):
     optimization_db = FakeConnection((arrival, departure))
     connections = iter((booking_db, optimization_db))
     monkeypatch.setattr(requests_route, "connect", lambda: next(connections))
-    monkeypatch.setattr(ai_contract, "connect", lambda: optimization_db)
+    skip_booking_rules(monkeypatch)
+    @contextmanager
+    def optimization_transaction():
+        with optimization_db:
+            yield optimization_db
+
+    monkeypatch.setattr(reoptimize, "transaction", optimization_transaction)
     monkeypatch.setitem(
         app.dependency_overrides,
         get_current_user,
@@ -266,49 +280,12 @@ def install_fake_services(monkeypatch, *, timeout=False):
     return booking_db, optimization_db, calls, payload
 
 
-def test_booking_calls_ai_and_returns_selected_request_result(monkeypatch):
-    booking_db, optimization_db, calls, payload = install_fake_services(monkeypatch)
-
-    response = CLIENT.post("/api/v1/requests", json=payload)
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["request_id"] == 31
-    assert body["energy_needed_kwh"] == 10
-    assert body["allocated_kwh"] == 8
-    assert body["shortfall_kwh"] == 2
-    assert booking_db.commits == 1
-    assert calls[0][0] == "http://ai-engine.test/ai/optimize"
-    assert calls[0][2] == 15.0
-    request = calls[0][1]["requests"][0]
-    assert request["energy_needed_kwh"] == 10
-    assert request["connector_type"] == "CCS2"
-    assert optimization_db.fake_cursor.executed[0][0].startswith("SELECT pg_advisory_xact_lock")
-    assert "COALESCE(MAX(target_version)" in optimization_db.fake_cursor.executed[1][0]
-    assert any("UPDATE schedule sc SET is_active = FALSE" in sql for sql, _ in optimization_db.fake_cursor.executed)
-    assert not any("INSERT INTO notification" in sql for sql, _ in optimization_db.fake_cursor.executed)
-    assert any("status = 'COMPLETED'" in sql for sql, _ in optimization_db.fake_cursor.executed)
-
-
-def test_ai_timeout_keeps_committed_request_pending(monkeypatch):
-    booking_db, optimization_db, calls, payload = install_fake_services(monkeypatch, timeout=True)
-
-    response = CLIENT.post("/api/v1/requests", json=payload)
-
-    assert response.status_code == 503
-    assert "request 31 remains PENDING" in response.json()["detail"]
-    assert booking_db.commits == 1
-    assert calls[0][2] == 15.0
-    executed_sql = [sql for sql, _ in optimization_db.fake_cursor.executed]
-    assert any("status = 'FAILED'" in sql for sql in executed_sql)
-    assert not any("UPDATE charging_request SET shortfall_kwh" in sql for sql in executed_sql)
-
-
 def test_overlapping_vehicle_request_returns_409(monkeypatch):
     now = datetime.now(TZ).replace(second=0, microsecond=0)
     booking_db = FakeConnection((now + timedelta(hours=1), now + timedelta(hours=2)))
     connections = iter((booking_db,))
     monkeypatch.setattr(requests_route, "connect", lambda: next(connections))
+    skip_booking_rules(monkeypatch)
 
     class OverlapCursor(FakeCursor):
         def execute(self, query, params=()):
@@ -336,12 +313,13 @@ def test_overlapping_vehicle_request_returns_409(monkeypatch):
     response = CLIENT.post("/api/v1/requests", json=payload)
 
     assert response.status_code == 409
-    assert "overlapping" in response.json()["detail"]
+    assert response.json()["detail"]["code"] == "VEHICLE_REQUEST_OVERLAP"
+    assert "trùng khung giờ" in response.json()["detail"]["message"]
     assert booking_db.commits == 0
 
 
 @pytest.mark.parametrize("window_kind", ["arrival_after_horizon", "departure_after_horizon"])
-def test_booking_outside_optimization_horizon_is_rejected_before_database(
+def test_booking_outside_optimization_horizon_is_rejected_without_saving_or_queueing(
     monkeypatch, window_kind
 ):
     booking_db, _, calls, payload = install_fake_services(monkeypatch)
@@ -354,126 +332,15 @@ def test_booking_outside_optimization_horizon_is_rejected_before_database(
         departure = horizon_end + timedelta(minutes=15)
     payload["arrival_time"] = arrival.isoformat()
     payload["departure_time"] = departure.isoformat()
-    connect_calls = []
-    monkeypatch.setattr(requests_route, "connect", lambda: connect_calls.append(True))
 
     response = CLIENT.post("/api/v1/requests", json=payload)
 
     assert response.status_code == 422
-    assert "24 giờ tới" in response.json()["detail"]
-    assert connect_calls == []
-    assert booking_db.fake_cursor.executed == []
+    assert response.json()["detail"]["code"] == "OUTSIDE_HORIZON"
+    assert "24 giờ tới" in response.json()["detail"]["message"]
+    # Khóa idempotency được tra trước (gửi lại muộn vẫn nhận phản hồi cũ), rồi mới kiểm horizon.
+    executed = [sql for sql, _ in booking_db.fake_cursor.executed]
+    assert any("idempotency_key = %s" in sql for sql in executed)
+    assert not any(sql.startswith("INSERT") for sql in executed)
+    assert booking_db.commits == 0
     assert calls == []
-
-
-def test_get_request_schedule_includes_solver_metadata_and_explanation(monkeypatch):
-    slot_start = datetime(2026, 11, 20, 3, 15, tzinfo=TZ)
-    rows = [
-        {
-            "request_id": 31,
-            "status": "SCHEDULED",
-            "energy_needed_kwh": Decimal("10"),
-            "shortfall_kwh": Decimal("0"),
-            "port_id": 20,
-            "slot_start": slot_start,
-            "power_kw": Decimal("11"),
-            "version": 2,
-            "solver_status": "OPTIMAL",
-            "algorithm": "MILP_MPC",
-            "solve_ms": 17,
-            "explanation": "Lịch được xếp trong giờ thấp điểm.",
-        },
-        {
-            "request_id": 31,
-            "status": "SCHEDULED",
-            "energy_needed_kwh": Decimal("10"),
-            "shortfall_kwh": Decimal("0"),
-            "port_id": 20,
-            "slot_start": slot_start + timedelta(minutes=15),
-            "power_kw": Decimal("11"),
-            "version": 2,
-            "solver_status": "OPTIMAL",
-            "algorithm": "MILP_MPC",
-            "solve_ms": 17,
-            "explanation": "Lịch được xếp trong giờ thấp điểm.",
-        },
-    ]
-
-    class ScheduleCursor:
-        def __init__(self):
-            self.query = ""
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, traceback):
-            return False
-
-        def execute(self, query, params=()):
-            self.query = " ".join(query.split())
-
-        def fetchall(self):
-            return rows
-
-    class ScheduleConnection:
-        def __init__(self):
-            self.schedule_cursor = ScheduleCursor()
-            self.closed = False
-
-        def cursor(self, **kwargs):
-            return self.schedule_cursor
-
-        def close(self):
-            self.closed = True
-
-    connection = ScheduleConnection()
-    monkeypatch.setattr(requests_route, "connect", lambda: connection)
-    monkeypatch.setattr(requests_route, "dict_cursor", lambda _connection: connection.schedule_cursor)
-    monkeypatch.setitem(
-        app.dependency_overrides,
-        get_current_user,
-        lambda: AuthUser(3, "USER", "user1@sharegrid.vn", "Test User"),
-    )
-
-    response = CLIENT.get("/api/v1/requests/31/schedule")
-
-    assert response.status_code == 200
-    body = response.json()
-    assert body["status"] == "SCHEDULED"
-    assert body["solver_status"] == "OPTIMAL"
-    assert body["algorithm"] == "MILP_MPC"
-    assert body["solve_ms"] == 17
-    assert body["explanation"] == "Lịch được xếp trong giờ thấp điểm."
-    assert len(body["slots"]) == 2
-    assert body["slots"][0]["slot_start"] == slot_start.isoformat()
-    assert body["slots"][0]["tariff_tier"] == "OFF_PEAK"
-    assert body["slots"][0]["unit_price_vnd"] == 1620.0
-    assert body["slots"][0]["slot_cost_vnd"] == round(11 * 0.25 * 1620.0, 2)
-    assert body["fulfillment_pct"] == 100.0
-    assert body["estimated_cost_vnd"] == round(11 * 0.25 * 1620.0 * 2, 2)
-    assert "summary" in body
-    assert body["summary"]["fulfillment_pct"] == 100.0
-    assert "LEFT JOIN LATERAL" in connection.schedule_cursor.query
-    assert "optimization_run" in connection.schedule_cursor.query
-    assert connection.closed
-
-
-def test_get_tariffs_returns_24_hours():
-    response = CLIENT.get("/api/v1/tariffs")
-    assert response.status_code == 200
-    body = response.json()
-    assert body["status"] == "success"
-    assert body["count"] == 24
-    assert len(body["data"]) == 24
-    # Hour 2 should be OFF_PEAK (1620)
-    assert body["data"][2]["tariff_tier"] == "OFF_PEAK"
-    assert body["data"][2]["vnd_per_kwh"] == 1620.0
-    # Hour 19 should be PEAK (4212)
-    assert body["data"][19]["tariff_tier"] == "PEAK"
-    assert body["data"][19]["vnd_per_kwh"] == 4212.0
-    # Hour 10 should be NORMAL (2700)
-    assert body["data"][10]["tariff_tier"] == "NORMAL"
-    assert body["data"][10]["vnd_per_kwh"] == 2700.0
-    assert body["rates"]["OFF_PEAK"] == 1620.0
-    assert body["rates"]["NORMAL"] == 2700.0
-    assert body["rates"]["PEAK"] == 4212.0

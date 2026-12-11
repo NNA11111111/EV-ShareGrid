@@ -37,11 +37,17 @@ CREATE TABLE vehicle (
     vehicle_id BIGSERIAL PRIMARY KEY,
     user_id BIGINT REFERENCES app_user(user_id) ON DELETE CASCADE,
     model_id BIGINT REFERENCES vehicle_model(model_id),
-    plate_number VARCHAR(20) UNIQUE NOT NULL,
+    plate_number VARCHAR(20) NOT NULL,
     nickname VARCHAR(50),
     default_soc_target NUMERIC(5,2) DEFAULT 80.00,
-    is_default BOOLEAN DEFAULT FALSE
+    is_default BOOLEAN DEFAULT FALSE,
+    -- Xóa xe = lưu trữ (giữ lịch sử charging_request); NULL = đang dùng.
+    archived_at TIMESTAMPTZ
 );
+-- Biển số duy nhất trong số xe chưa lưu trữ (xe đã bán/xóa có thể được đăng ký lại).
+CREATE UNIQUE INDEX uq_vehicle_plate_active ON vehicle (plate_number) WHERE archived_at IS NULL;
+-- Mỗi người dùng tối đa một xe mặc định trong số xe chưa lưu trữ.
+CREATE UNIQUE INDEX uq_vehicle_default_per_user ON vehicle (user_id) WHERE is_default AND archived_at IS NULL;
 
 -- 4. grid_cluster
 CREATE TABLE grid_cluster (
@@ -55,7 +61,9 @@ CREATE TABLE grid_cluster (
     centroid_lng NUMERIC(9,6),
     boundary GEOMETRY(MultiPolygon, 4326),
     grid_limit_kw NUMERIC(12,3) NOT NULL,
-    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+    -- Tăng ở mọi event đổi input của cụm (backend.jobs.enqueue_optimization); xem migration 331.
+    input_seq BIGINT NOT NULL DEFAULT 0
 );
 
 -- 5. charging_station
@@ -68,7 +76,10 @@ CREATE TABLE charging_station (
     province VARCHAR(50) NOT NULL,
     area_label VARCHAR(50),
     supported_vehicle_type VARCHAR(20) DEFAULT 'ALL',
-    status VARCHAR(20) DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'ACTIVE', 'MAINTENANCE', 'OFFLINE')),
+    -- REJECTED: ADMIN từ chối (HOST sửa để gửi duyệt lại); LOCKED: ADMIN khóa (migration 170).
+    status VARCHAR(20) DEFAULT 'PENDING'
+        CONSTRAINT charging_station_status_check
+        CHECK (status IN ('PENDING', 'ACTIVE', 'MAINTENANCE', 'OFFLINE', 'REJECTED', 'LOCKED')),
     ocpp_id VARCHAR(50),
     phone VARCHAR(20),
     osm_id VARCHAR(50),
@@ -89,7 +100,11 @@ CREATE TABLE charging_station (
     listed_network VARCHAR(50),
     listed_port_count INTEGER,
     listed_max_port_kw NUMERIC(10,3),
-    qa_notes TEXT
+    qa_notes TEXT,
+    -- Thời điểm HOST dự kiến cả trạm hoạt động lại (chỉ khi MAINTENANCE/OFFLINE).
+    expected_back_at TIMESTAMPTZ,
+    CONSTRAINT ck_station_expected_back_at_inactive
+        CHECK (status IN ('MAINTENANCE', 'OFFLINE') OR expected_back_at IS NULL)
 );
 CREATE INDEX idx_charging_station_location ON charging_station USING GIST(location);
 
@@ -98,12 +113,19 @@ CREATE TABLE port (
     port_id BIGSERIAL PRIMARY KEY,
     station_id BIGINT REFERENCES charging_station(station_id) ON DELETE CASCADE,
     port_code VARCHAR(20) NOT NULL,
-    connector_type VARCHAR(20) NOT NULL,
+    connector_type VARCHAR(20) NOT NULL
+        CONSTRAINT chk_port_connector_type CHECK (connector_type IN ('CCS2', 'Type2', 'CHAdeMO', 'AC_HOME')),
     control_type VARCHAR(20) CHECK (control_type IN ('CONTINUOUS', 'ON_OFF_SWITCH')),
     status VARCHAR(20) DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'MAINTENANCE', 'OFFLINE')),
     min_power_kw NUMERIC(10,3) DEFAULT 0.000,
     max_power_kw NUMERIC(10,3) NOT NULL,
-    CONSTRAINT uk_station_port_code UNIQUE (station_id, port_code)
+    -- Thời điểm HOST dự kiến cổng hoạt động lại (chỉ khi MAINTENANCE/OFFLINE).
+    expected_back_at TIMESTAMPTZ,
+    CONSTRAINT uk_station_port_code UNIQUE (station_id, port_code),
+    CONSTRAINT ck_port_expected_back_at_inactive
+        CHECK (status <> 'ACTIVE' OR expected_back_at IS NULL),
+    CONSTRAINT chk_port_power_range
+        CHECK (min_power_kw >= 0 AND max_power_kw > 0 AND min_power_kw <= max_power_kw)
 );
 
 -- 7. tariff_window
@@ -138,14 +160,24 @@ CREATE TABLE optimization_job (
     job_id BIGSERIAL PRIMARY KEY,
     cluster_id BIGINT REFERENCES grid_cluster(cluster_id),
     target_version BIGINT NOT NULL,
-    status VARCHAR(20) DEFAULT 'QUEUED' CHECK (status IN ('QUEUED', 'RUNNING', 'COMPLETED', 'FAILED')),
+    status VARCHAR(20) DEFAULT 'QUEUED' CONSTRAINT optimization_job_status_check
+        CHECK (status IN ('QUEUED', 'RUNNING', 'COMPLETED', 'FAILED', 'SUPERSEDED')),
     events_count INT DEFAULT 1,
     attempt_count INT DEFAULT 0,
     queued_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     started_at TIMESTAMPTZ,
     finished_at TIMESTAMPTZ,
     lease_expires_at TIMESTAMPTZ,
-    worker_id VARCHAR(50)
+    worker_id VARCHAR(50),
+    -- Hàng đợi (ticket 10, migration 100): nguyên nhân gần nhất, request/event đã gộp,
+    -- token fencing của lần claim, lỗi cuối, job kế tiếp khi job này bị thay.
+    trigger_type VARCHAR(50),
+    request_ids BIGINT[] NOT NULL DEFAULT '{}',
+    event_ids BIGINT[] NOT NULL DEFAULT '{}',
+    lease_token VARCHAR(64),
+    error_code VARCHAR(50),
+    error_message TEXT,
+    superseded_by_job_id BIGINT REFERENCES optimization_job(job_id)
 );
 
 -- 10. charging_request
@@ -156,7 +188,10 @@ CREATE TABLE charging_request (
     cluster_id BIGINT REFERENCES grid_cluster(cluster_id),
     station_id BIGINT REFERENCES charging_station(station_id),
     scenario_id BIGINT REFERENCES simulation_scenario(scenario_id),
-    idempotency_key VARCHAR(100) UNIQUE,
+    -- Idempotency theo từng người dùng (UNIQUE (user_id, idempotency_key) bên dưới);
+    -- request_hash = SHA-256 hex của payload đã chuẩn hóa (migration 090).
+    idempotency_key VARCHAR(100),
+    request_hash CHAR(64),
     arrival_time TIMESTAMPTZ NOT NULL,
     departure_time TIMESTAMPTZ NOT NULL,
     soc_now NUMERIC(5,2) NOT NULL,
@@ -168,14 +203,34 @@ CREATE TABLE charging_request (
     shortfall_kwh NUMERIC(14,6) DEFAULT 0.0,
     priority_weight NUMERIC(8,3) DEFAULT 1.0,
     status VARCHAR(20) DEFAULT 'PENDING' CHECK (status IN ('PENDING', 'SCHEDULED', 'CONFIRMED', 'CHARGING', 'DONE', 'CANCELLED', 'NO_SHOW', 'FAILED')),
-    -- EV-N06: kWh lưới đã cam kết khi CONFIRMED (cả phiên) và thời điểm hết hiệu lực.
+    -- Cam kết khi xác nhận (EV-N06, migration 003/160): kWh lưới lịch hiện hành cấp được cho
+    -- cả phiên (gồm phần đã nạp), hiệu lực tới commit_until = departure_time. NULL khi chưa
+    -- xác nhận; trigger trg_clear_commitment_on_edit xóa khi sửa giờ/SOC.
     committed_kwh NUMERIC(14,6),
     commit_until TIMESTAMPTZ,
+    -- Tùy chọn "Làm tròn theo giờ" (EV-N06): khối sạc bắt đầu lúc :00, dài bội số 1 giờ.
     hourly_rounding BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Walk-in và hàng chờ ảo theo trạm (migration 190): WAITING → HELD (giữ held_port_id tới
+    -- hold_expires_at) → SEATED khi check-in, hoặc EXPIRED khi hết giờ giữ.
+    is_walk_in BOOLEAN NOT NULL DEFAULT FALSE,
+    walkin_status VARCHAR(10),
+    walkin_queued_at TIMESTAMPTZ,
+    held_port_id BIGINT REFERENCES port(port_id),
+    hold_expires_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT chk_request_soc CHECK (soc_now < soc_target AND soc_target <= 100),
     CONSTRAINT chk_request_time CHECK (departure_time > arrival_time),
-    CONSTRAINT chk_request_commit CHECK (committed_kwh IS NULL OR (committed_kwh >= 0 AND committed_kwh <= energy_needed_kwh))
+    CONSTRAINT chk_request_commitment CHECK (
+        (committed_kwh IS NULL AND commit_until IS NULL)
+        OR (committed_kwh >= 0 AND commit_until IS NOT NULL)
+    ),
+    CONSTRAINT chk_request_commit CHECK (committed_kwh IS NULL OR (committed_kwh >= 0 AND committed_kwh <= energy_needed_kwh)),
+    CONSTRAINT chk_request_walkin CHECK (
+        (NOT is_walk_in AND walkin_status IS NULL AND walkin_queued_at IS NULL
+            AND held_port_id IS NULL AND hold_expires_at IS NULL)
+        OR (is_walk_in AND walkin_queued_at IS NOT NULL AND walkin_status IN ('WAITING', 'HELD', 'SEATED', 'EXPIRED')
+            AND (walkin_status <> 'HELD' OR (held_port_id IS NOT NULL AND hold_expires_at IS NOT NULL)))
+    )
 );
 
 -- Cam kết hết hiệu lực khi người dùng sửa giờ hoặc SOC (EV-N06).
@@ -213,7 +268,9 @@ CREATE TABLE optimization_run (
     n_requests INT NOT NULL,
     weights_json JSONB,
     input_json JSONB,
-    kpi_json JSONB
+    kpi_json JSONB,
+    -- FallbackReason AI trả (NULL khi NONE); xem migration 330.
+    fallback_reason VARCHAR(30)
 );
 
 -- 12. run_request
@@ -235,9 +292,12 @@ CREATE TABLE schedule (
     request_id BIGINT REFERENCES charging_request(request_id),
     port_id BIGINT REFERENCES port(port_id),
     slot_start TIMESTAMPTZ NOT NULL,
-    power_kw NUMERIC(10,6) NOT NULL,
+    power_kw NUMERIC(10,6) NOT NULL CONSTRAINT chk_schedule_power_positive CHECK (power_kw > 0),
     version INT DEFAULT 1,
-    is_active BOOLEAN DEFAULT TRUE
+    is_active BOOLEAN DEFAULT TRUE,
+    -- Đơn giá chốt khi commit (ticket 08); NULL = dòng cũ, tính theo biểu giá hiện hành.
+    unit_price_vnd NUMERIC(14,2) CONSTRAINT chk_schedule_unit_price_non_negative
+        CHECK (unit_price_vnd IS NULL OR unit_price_vnd >= 0)
 );
 CREATE UNIQUE INDEX idx_schedule_active_port_slot ON schedule (port_id, slot_start) WHERE (is_active = TRUE);
 
@@ -270,8 +330,26 @@ CREATE TABLE notification (
     channel VARCHAR(20) DEFAULT 'APP_PUSH',
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     sent_at TIMESTAMPTZ,
-    read_at TIMESTAMPTZ
+    read_at TIMESTAMPTZ,
+    -- Dữ liệu có cấu trúc (migration 150): diff của SCHEDULE_CHANGED (version, cổng/giờ cũ → mới, lý do).
+    payload_json JSONB
 );
+
+-- Thông báo mới → pg_notify cho SSE /api/v1/notifications/stream (migration 191).
+CREATE OR REPLACE FUNCTION notify_notification_insert() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM pg_notify(
+        'evsg_notification',
+        json_build_object('user_id', NEW.user_id, 'notif_id', NEW.notif_id)::text
+    );
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER trg_notification_notify
+    AFTER INSERT ON notification
+    FOR EACH ROW EXECUTE FUNCTION notify_notification_insert();
 
 -- 16. forecast_model
 CREATE TABLE forecast_model (
@@ -319,5 +397,44 @@ CREATE TABLE outbox_event (
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     published_at TIMESTAMPTZ,
     attempts INT DEFAULT 0,
-    status VARCHAR(20) DEFAULT 'PENDING'
+    -- PENDING / PUBLISHED / FAILED (thử lại lúc next_attempt_at) / DEAD (migration 100).
+    status VARCHAR(20) DEFAULT 'PENDING',
+    next_attempt_at TIMESTAMPTZ,
+    last_error TEXT
 );
+
+-- 20. audit_log (ticket 17, D-09): thao tác ADMIN/HOST làm đổi dữ liệu, cũ -> mới.
+-- Không FK tới app_user: nhật ký sống lâu hơn tài khoản.
+CREATE TABLE audit_log (
+    audit_id BIGSERIAL PRIMARY KEY,
+    actor_user_id BIGINT NOT NULL,
+    actor_role VARCHAR(20) NOT NULL,
+    actor_email VARCHAR(100),
+    action VARCHAR(50) NOT NULL,
+    entity_type VARCHAR(50) NOT NULL,
+    entity_id BIGINT,
+    old_value JSONB,
+    new_value JSONB,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Index truy vấn nóng (EV-T09; migration 041_hot_indexes.sql cho volume cũ).
+CREATE INDEX idx_charging_station_cluster_status ON charging_station (cluster_id, status);
+CREATE INDEX idx_charging_request_cluster_status ON charging_request (cluster_id, status);
+CREATE INDEX idx_charging_request_vehicle_arrival ON charging_request (vehicle_id, arrival_time);
+CREATE INDEX idx_charging_request_user ON charging_request (user_id);
+CREATE UNIQUE INDEX uq_charging_request_user_idempotency ON charging_request (user_id, idempotency_key);
+CREATE INDEX idx_run_request_request ON run_request (request_id);
+CREATE INDEX idx_schedule_request_slot ON schedule (request_id, slot_start);
+CREATE INDEX idx_schedule_run ON schedule (run_id);
+CREATE INDEX idx_charging_session_request ON charging_session (request_id);
+CREATE INDEX idx_notification_user_created ON notification (user_id, created_at DESC);
+CREATE UNIQUE INDEX uq_optimization_job_cluster_queued ON optimization_job (cluster_id) WHERE status = 'QUEUED';
+CREATE INDEX idx_optimization_job_claim ON optimization_job (status, queued_at, job_id);
+CREATE INDEX idx_optimization_job_request_ids ON optimization_job USING GIN (request_ids);
+CREATE INDEX idx_outbox_event_retry ON outbox_event (status, next_attempt_at);
+CREATE INDEX idx_request_walkin_queue ON charging_request (station_id, walkin_queued_at, request_id)
+    WHERE walkin_status IN ('WAITING', 'HELD');
+CREATE INDEX idx_audit_log_created ON audit_log (created_at DESC, audit_id DESC);
+CREATE INDEX idx_audit_log_entity ON audit_log (entity_type, entity_id);
+CREATE INDEX idx_audit_log_actor ON audit_log (actor_user_id, created_at DESC);

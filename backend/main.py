@@ -8,17 +8,34 @@ PROJECT_DIR = BASE_DIR.parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from backend.auth import check_startup_configuration
 from backend.routes.auth import router as auth_router
 from backend.routes.admin import router as admin_router
+from backend.routes.admin_monitoring import router as admin_monitoring_router
+from backend.routes.admin_benchmark import router as admin_benchmark_router
+from backend.routes.clusters import router as clusters_router
 from backend.routes.host import router as host_router
+from backend import notification_stream
+from backend.routes.jobs import router as jobs_router
 from backend.routes.notifications import router as notifications_router
 from backend.routes.request_actions import router as request_actions_router
 from backend.routes.requests import router as requests_router
+from backend.routes.sessions import router as sessions_router
 from backend.routes.vehicles import router as vehicles_router
 
-app = FastAPI(title="EV ShareGrid Backend API", version="1.0.0")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    check_startup_configuration()
+    yield
+    notification_stream.HUB.stop()  # đóng kết nối LISTEN của SSE
+
+
+app = FastAPI(title="EV ShareGrid Backend API", version="1.0.0", lifespan=lifespan)
 
 cors_origins = [
     origin.strip()
@@ -43,9 +60,14 @@ app.add_middleware(
 
 app.include_router(requests_router)
 app.include_router(request_actions_router)
+app.include_router(sessions_router)
+app.include_router(jobs_router)
 app.include_router(auth_router)
 app.include_router(host_router)
 app.include_router(admin_router)
+app.include_router(admin_monitoring_router)
+app.include_router(admin_benchmark_router)
+app.include_router(clusters_router)
 app.include_router(notifications_router)
 app.include_router(vehicles_router)
 

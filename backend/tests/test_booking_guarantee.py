@@ -134,7 +134,9 @@ def test_booking_returns_feasibility_and_hourly_rounding_is_stored(monkeypatch):
     monkeypatch.setattr(requests_route, "check_booking_feasibility",
                         lambda cluster_id, request_id: seen.append((cluster_id, request_id)) or feasibility_body())
     response = CLIENT.post("/api/v1/requests", json={**payload, "hourly_rounding": True})
-    assert response.status_code == 200, response.text
+    # Luồng đặt lịch qua hàng đợi: 202 {request_id, job_id, status: QUEUED} kèm feasibility.
+    assert response.status_code == 202, response.text
+    assert response.json()["status"] == "QUEUED"
     assert seen == [(7, 31)]
     assert response.json()["feasibility"]["alternatives"][0]["kind"] == "OTHER_STATION"
     insert = next(params for sql, params in booking_db.fake_cursor.executed if "INSERT INTO charging_request" in sql)

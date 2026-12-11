@@ -1,15 +1,24 @@
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
-
 from fastapi.testclient import TestClient
 
 from backend.auth import AuthUser, get_current_user
-from backend.ai_contract import AIUpstreamError
+from backend.clock import VN_TZ
 from backend.main import app
 from backend.routes import request_actions
 
 
 client = TestClient(app)
+
+
+def record_enqueue(monkeypatch, calls):
+    """Route xếp job trong transaction của nó (worker tối ưu sau): ghi lại lời gọi, trả job 41."""
+    monkeypatch.setattr(
+        request_actions,
+        "enqueue_optimization",
+        lambda cursor, cluster_id, trigger_type, **kwargs: calls.append(
+            (cluster_id, trigger_type, kwargs.get("request_ids"))
+        ) or 41,
+    )
 
 
 class ActionCursor:
@@ -40,9 +49,10 @@ class ActionCursor:
                     "soc_now": 20,
                     "checked_at": self.checked_at,
                 }
-        elif "SELECT cluster_id, status FROM charging_request" in normalized:
+        elif "SELECT cluster_id, status, station_id" in normalized:
             if self.found:
-                self.one = {"cluster_id": 7, "status": self.status}
+                self.one = {"cluster_id": 7, "status": self.status, "station_id": 10,
+                            "now": self.checked_at}
         elif "SELECT session_id FROM charging_session" in normalized:
             self.one = None
         elif "SELECT port_id FROM schedule" in normalized:
@@ -88,6 +98,8 @@ def setup(monkeypatch, *, status="SCHEDULED", late=True, found=True):
     connection = ActionConnection(status=status, late=late, found=found)
     monkeypatch.setattr(request_actions, "connect", lambda: connection)
     monkeypatch.setattr(request_actions, "dict_cursor", lambda conn: conn.cursor())
+    # Hàng chờ walk-in có test riêng trên DB thật (test_walkin.py).
+    monkeypatch.setattr(request_actions.walkin, "promote", lambda cursor, station_id, *, at: [])
     monkeypatch.setitem(
         app.dependency_overrides,
         get_current_user,
@@ -106,7 +118,7 @@ def test_confirm_checks_owner_and_status(monkeypatch):
         "request_id": 31,
         "status": "CONFIRMED",
         "committed_kwh": 8.5,
-        "commit_until": connection.fake_cursor.departure_time.isoformat(),
+        "commit_until": connection.fake_cursor.departure_time.astimezone(VN_TZ).isoformat(),
     }
     assert connection.fake_cursor.executed[0][1] == (31, 3)
     confirm_sql = [sql for sql, _ in connection.fake_cursor.executed if "status = 'CONFIRMED'" in sql]
@@ -119,50 +131,31 @@ def test_confirm_checks_owner_and_status(monkeypatch):
 def test_cancel_deactivates_future_schedule_and_reoptimizes(monkeypatch):
     connection = setup(monkeypatch)
     calls = []
-    monkeypatch.setattr(
-        request_actions,
-        "trigger_cluster_reoptimize",
-        lambda cluster_id, **kwargs: calls.append((cluster_id, kwargs)) or SimpleNamespace(status=SimpleNamespace(value="FEASIBLE")),
-    )
+    record_enqueue(monkeypatch, calls)
 
     response = client.post("/api/v1/requests/31/cancel")
 
     assert response.status_code == 200
     assert response.json()["status"] == "CANCELLED"
-    assert calls == [(7, {"trigger_type": "USER_CANCEL"})]
+    assert response.json()["optimization_status"] is None
+    assert response.json()["job_id"] == 41
+    assert response.json()["reoptimize"]["status"] == "QUEUED"
+    assert calls == [(7, "USER_CANCEL", [31])]
     assert any("slot_start >= CURRENT_TIMESTAMP" in sql for sql, _ in connection.fake_cursor.executed)
-
-
-def test_cancel_ai_failure_does_not_claim_request_is_pending(monkeypatch):
-    setup(monkeypatch)
-    monkeypatch.setattr(
-        request_actions,
-        "trigger_cluster_reoptimize",
-        lambda *args, **kwargs: (_ for _ in ()).throw(AIUpstreamError(503, "AI Engine unavailable")),
-    )
-
-    response = client.post("/api/v1/requests/31/cancel")
-
-    assert response.status_code == 503
-    assert "CANCELLED" not in response.json()["detail"]
-    assert "PENDING" not in response.json()["detail"]
 
 
 def test_late_checkin_creates_in_progress_session_and_reoptimizes(monkeypatch):
     connection = setup(monkeypatch, status="CONFIRMED", late=True)
     calls = []
-    monkeypatch.setattr(
-        request_actions,
-        "trigger_cluster_reoptimize",
-        lambda cluster_id, **kwargs: calls.append((cluster_id, kwargs)) or SimpleNamespace(status=SimpleNamespace(value="FEASIBLE")),
-    )
+    record_enqueue(monkeypatch, calls)
 
     response = client.post("/api/v1/requests/31/checkin")
 
     assert response.status_code == 200
     assert response.json()["session_id"] == 501
     assert response.json()["port_id"] == 42
-    assert calls == [(7, {"trigger_type": "LATE_CHECKIN"})]
+    assert calls == [(7, "LATE_CHECKIN", [31])]
+    assert response.json()["reoptimize"]["job_id"] == 41
     insert_sql, insert_params = next(item for item in connection.fake_cursor.executed if "INSERT INTO charging_session" in item[0])
     assert "'IN_PROGRESS', FALSE" in insert_sql
     assert insert_params == (31, 42, 20)
@@ -174,4 +167,4 @@ def test_request_actions_do_not_reveal_other_users_requests(monkeypatch):
     response = client.post("/api/v1/requests/99/confirm")
 
     assert response.status_code == 404
-    assert response.json()["detail"] == "Charging request not found"
+    assert response.json()["detail"]["code"] == "REQUEST_NOT_FOUND"

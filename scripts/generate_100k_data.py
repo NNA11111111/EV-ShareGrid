@@ -15,6 +15,10 @@ import pandas as pd
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(BASE_DIR, "data")
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+
+from backend.migrations import sync_id_sequences  # noqa: E402
 
 DB_CONFIG = {
     "dbname": os.environ.get("POSTGRES_DB", "ev_sharegrid"),
@@ -389,6 +393,22 @@ def generate_scenario_files():
         )
 
 
+def seed_simulation_scenarios():
+    """Ghi các kịch bản (ID cố định 1..N) và đẩy sequence lên sau ID đã nạp."""
+    from contextlib import closing
+
+    import psycopg2
+
+    with closing(psycopg2.connect(**DB_CONFIG)) as conn, conn, conn.cursor() as cur:
+        for sc_id, req_count in enumerate(SCENARIOS, start=1):
+            cur.execute("""
+                INSERT INTO simulation_scenario (scenario_id, name, registry_users, active_requests)
+                VALUES (%s, %s, 100000, %s)
+                ON CONFLICT (scenario_id) DO UPDATE SET active_requests = EXCLUDED.active_requests;
+            """, (sc_id, f"Kịch bản Thực nghiệm {req_count} requests", req_count))
+        sync_id_sequences(cur, {"simulation_scenario": "scenario_id"})
+
+
 def generate_100k_dataset():
     print("⏳ Đang đọc danh mục 19 mẫu xe & trạm sạc thực tế từ Ánh...")
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -493,19 +513,7 @@ def generate_100k_dataset():
 
     # 6. Ghi simulation_scenario vào PostgreSQL nếu có kết nối
     try:
-        import psycopg2
-
-        conn = psycopg2.connect(**DB_CONFIG)
-        cur = conn.cursor()
-        for sc_id, req_count in enumerate(SCENARIOS, start=1):
-            cur.execute("""
-                INSERT INTO simulation_scenario (scenario_id, name, registry_users, active_requests)
-                VALUES (%s, %s, 100000, %s)
-                ON CONFLICT (scenario_id) DO UPDATE SET active_requests = EXCLUDED.active_requests;
-            """, (sc_id, f"Kịch bản Thực nghiệm {req_count} requests", req_count))
-        conn.commit()
-        cur.close()
-        conn.close()
+        seed_simulation_scenarios()
         print("🎉 Đã đồng bộ 6 simulation_scenario vào PostgreSQL!")
     except Exception as e:
         print(f"ℹ️ Không thể kết nối PostgreSQL: {e}")

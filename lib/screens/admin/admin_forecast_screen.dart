@@ -95,9 +95,12 @@ class _AdminForecastScreenState extends PortalRowsState<AdminForecastScreen> {
       route: '/admin/forecast',
       title: 'Dự báo nhu cầu sạc',
       eyebrow: 'Quản trị',
-      simulationLabel: null,
+      simulationLabel: 'Mô phỏng',
       children: [
-        const MutedText('Dự báo 24 giờ theo lịch sử check-in của cụm.'),
+        const MutedText(
+          'Mô phỏng: dự báo số lượt sạc 24 giờ theo lịch sử check-in của '
+          'cụm. Không dùng để điều khiển công suất.',
+        ),
         dataPane((rows) {
           if (rows.isEmpty) {
             return const AppCard(child: MutedText('Chưa có cụm điều phối.'));

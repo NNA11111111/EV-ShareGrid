@@ -16,6 +16,24 @@ import pandas as pd
 import psycopg2
 from psycopg2.extras import execute_values
 
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+from backend.migrations import sync_id_sequences  # noqa: E402
+from scripts.demo_seed import seed_demo_catalog  # noqa: E402
+
+# Bảng nạp ID tường minh -> cột khóa; sequence phải được đẩy lên sau seed.
+SEEDED_ID_KEYS = {
+    "app_user": "user_id",
+    "grid_cluster": "cluster_id",
+    "vehicle_model": "model_id",
+    "vehicle": "vehicle_id",
+    "charging_station": "station_id",
+    "port": "port_id",
+    "tariff_window": "tariff_id",
+}
+
 DB_CONFIG = {
     "dbname": os.environ.get("POSTGRES_DB", "ev_sharegrid"),
     "user": os.environ.get("POSTGRES_USER", "postgres"),
@@ -24,7 +42,7 @@ DB_CONFIG = {
     "port": int(os.environ.get("POSTGRES_PORT", 5432))
 }
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = ROOT_DIR
 DATA_DIR = os.path.join(BASE_DIR, "data")
 DOCS_DIR = os.path.join(BASE_DIR, "docs")
 DATAOFANH_DIR = os.path.join(DOCS_DIR, "dataofanh")
@@ -363,13 +381,7 @@ def seed_tariffs(cursor, tariffs):
     if tariffs.empty:
         return
     # Bản seed cũ gán ID trực tiếp nên sequence có thể nằm sau các ID đã dùng.
-    cursor.execute("LOCK TABLE tariff_window IN SHARE ROW EXCLUSIVE MODE")
-    cursor.execute("""
-        SELECT setval('tariff_window_tariff_id_seq', GREATEST(
-            COALESCE((SELECT MAX(tariff_id) FROM tariff_window), 1),
-            (SELECT last_value FROM tariff_window_tariff_id_seq)
-        ))
-    """)
+    sync_id_sequences(cursor, {"tariff_window": "tariff_id"})
     fields = ("cluster_id", "day_type", "band", "start_time", "end_time",
               "price_vnd_kwh", "source_ref", "valid_from")
     execute_values(cursor, """
@@ -518,6 +530,9 @@ def seed_postgres_database(df_models, df_stations, df_ports, df_tariff):
                   p["control_type"], p["status"], float(p["min_power_kw"]), float(p["max_power_kw"])))
 
         seed_tariffs(cur, df_tariff)
+        sync_id_sequences(cur, SEEDED_ID_KEYS)
+        # DEMO_SEED (SIMULATED) sau khi đẩy sequence: dòng demo lấy ID mới, không đụng ID khảo sát.
+        seed_demo_catalog(cur, demo_ids.get("USER"))
 
         conn.commit()
     except Exception as e:

@@ -17,14 +17,17 @@ from pydantic import BaseModel, Field, field_validator
 from backend.auth import (
     AuthConfigurationError,
     AuthUser,
-    configured_password_hashes,
+    burn_password_check,
     create_access_token,
+    dev_auth_bypass_enabled,
     hash_password,
     DEMO_EMAILS,
     require_roles,
+    seed_password_hashes,
     verify_password,
 )
 from backend.db import connect, dict_cursor
+from backend.errors import api_error
 
 
 class AuthRoute(APIRoute):
@@ -74,24 +77,54 @@ router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"], route_class=A
 EMAIL_PATTERN = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 
-# One fixed window shared by login and registration, per client and per process.
-AUTH_LIMIT = 20
-AUTH_WINDOW = 60
-_buckets: OrderedDict[str, tuple[float, int]] = OrderedDict()
-_bucket_lock = Lock()
+class FixedWindowLimiter:
+    """In-process fixed-window counter per key (per backend process, not shared across replicas)."""
+
+    def __init__(self, limit: int, window: int = 60, max_keys: int = 10_000):
+        self.limit = limit
+        self.window = window
+        self.max_keys = max_keys
+        self._buckets: OrderedDict[str, tuple[float, int]] = OrderedDict()
+        self._lock = Lock()
+
+    def hit(self, key: str) -> None:
+        with self._lock:
+            now = monotonic()
+            while self._buckets and next(iter(self._buckets.values()))[0] <= now:
+                self._buckets.popitem(last=False)
+            until, count = self._buckets.get(key, (now + self.window, 0))
+            if count >= self.limit or (key not in self._buckets and len(self._buckets) >= self.max_keys):
+                raise api_error(429, "TOO_MANY_ATTEMPTS", "Quá nhiều lần thử. Vui lòng thử lại sau.",
+                                headers={"Retry-After": str(max(1, math.ceil(until - now)))})
+            self._buckets[key] = (until, count + 1)
+
+    def forget(self, key: str) -> None:
+        with self._lock:
+            self._buckets.pop(key, None)
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
 
 
-def limit_auth(request: Request):
-    ip = request.client.host if request.client else "unknown"
-    with _bucket_lock:
-        now = monotonic()
-        while _buckets and next(iter(_buckets.values()))[0] <= now:
-            _buckets.popitem(last=False)
-        until, count = _buckets.get(ip, (now + AUTH_WINDOW, 0))
-        if count >= AUTH_LIMIT or (ip not in _buckets and len(_buckets) >= 10000):
-            raise HTTPException(429, detail="Quá nhiều lần thử. Vui lòng thử lại sau.",
-                                headers={"Retry-After": str(math.ceil(until - now))})
-        _buckets[ip] = (until, count + 1)
+# The client address is the real one only when uvicorn runs with --proxy-headers behind nginx
+# (backend/Dockerfile, nginx/default.conf); otherwise every user would share nginx's IP.
+LOGIN_PER_ACCOUNT = FixedWindowLimiter(20)   # per (email, IP): guessing one account's password
+LOGIN_PER_IP = FixedWindowLimiter(100)       # per IP: spraying many accounts from one client
+REGISTER_PER_IP = FixedWindowLimiter(20)
+
+
+def reset_rate_limits() -> None:
+    for limiter in (LOGIN_PER_ACCOUNT, LOGIN_PER_IP, REGISTER_PER_IP):
+        limiter.reset()
+
+
+def client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def limit_register(request: Request):
+    REGISTER_PER_IP.hit(client_ip(request))
 
 
 class LoginRequest(BaseModel):
@@ -146,33 +179,50 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(min_length=6, max_length=128)
 
 
-@router.post("/login", dependencies=[Depends(limit_auth)])
-def login(body: LoginRequest):
+@router.post("/login")
+def login(body: LoginRequest, request: Request):
+    ip = client_ip(request)
+    account_key = f"{body.email}|{ip}"
+    LOGIN_PER_ACCOUNT.hit(account_key)
+    LOGIN_PER_IP.hit(ip)
     connection = None
     try:
         connection = connect()
-        with dict_cursor(connection) as cursor:
+        with connection, dict_cursor(connection) as cursor:
             cursor.execute(
                 "SELECT user_id, role, email, full_name, password_hash FROM app_user WHERE lower(email) = %s AND status = 'ACTIVE'",
                 (body.email,),
             )
             row = cursor.fetchone()
+            if row is None:
+                burn_password_check(body.password)
+                raise api_error(401, "INVALID_CREDENTIALS", "Email hoặc mật khẩu không đúng.")
+
+            # app_user.password_hash is the source of truth; the environment only seeds it once.
+            password_hash = row.get("password_hash")
+            seeded = password_hash is None
+            if seeded:
+                password_hash = seed_password_hashes().get(body.email)
+            dev_demo = body.email in DEMO_EMAILS and dev_auth_bypass_enabled()
+            if not dev_demo:
+                if not password_hash:
+                    burn_password_check(body.password)
+                    raise api_error(401, "INVALID_CREDENTIALS", "Email hoặc mật khẩu không đúng.")
+                if not verify_password(body.password, password_hash):
+                    raise api_error(401, "INVALID_CREDENTIALS", "Email hoặc mật khẩu không đúng.")
+            if seeded and password_hash:
+                cursor.execute(
+                    "UPDATE app_user SET password_hash = %s WHERE user_id = %s AND password_hash IS NULL",
+                    (password_hash, row["user_id"]),
+                )
+    except HTTPException:
+        raise
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Authentication user store is unavailable") from exc
+        raise api_error(503, "AUTH_STORE_UNAVAILABLE", "Không truy cập được dữ liệu tài khoản. Vui lòng thử lại sau.") from exc
     finally:
         if connection is not None:
             connection.close()
-
-    if row is None:
-        raise HTTPException(status_code=401, detail="Invalid email or password")
-    try:
-        hashes = configured_password_hashes()
-    except AuthConfigurationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    password_hash = hashes.get(body.email, row.get("password_hash"))
-    dev_demo = body.email in hashes and os.getenv("DEV_AUTH_BYPASS", "0") == "1"
-    if not dev_demo and (not password_hash or not verify_password(body.password, password_hash)):
-        raise HTTPException(status_code=401, detail="Invalid email or password")
+    LOGIN_PER_ACCOUNT.forget(account_key)  # only consecutive failures count towards the lock
     return session_response(row)
 
 
@@ -181,7 +231,7 @@ def session_response(row):
     try:
         access_token, expires_in = create_access_token(user)
     except AuthConfigurationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise api_error(503, "AUTH_MISCONFIGURED", "Máy chủ chưa cấu hình xác thực đúng.", {"reason": str(exc)}) from exc
     return {
         "access_token": access_token,
         "token_type": "bearer",
@@ -195,16 +245,13 @@ def session_response(row):
     }
 
 
-@router.post("/register", dependencies=[Depends(limit_auth)])
+@router.post("/register", dependencies=[Depends(limit_register)])
 def register(body: RegisterRequest):
     duplicate = "Email này đã được sử dụng."
     if body.email in DEMO_EMAILS:
-        raise HTTPException(409, detail=duplicate)
-    try:
-        if body.email in configured_password_hashes():
-            raise HTTPException(409, detail=duplicate)
-    except AuthConfigurationError as exc:
-        raise HTTPException(503, detail="Cấu hình xác thực chưa sẵn sàng.") from exc
+        raise api_error(409, "EMAIL_TAKEN", duplicate)
+    if body.email in seed_password_hashes():
+        raise api_error(409, "EMAIL_TAKEN", duplicate)
 
     # Always insert normalized email. The unique constraint arbitrates concurrent inserts.
     # The lower(email) check also respects older records stored with mixed case.
@@ -225,12 +272,12 @@ def register(body: RegisterRequest):
             )
             row = cursor.fetchone()
             if row is None:
-                raise HTTPException(409, detail=duplicate)
+                raise api_error(409, "EMAIL_TAKEN", duplicate)
             return session_response(row)
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(503, detail="Chưa thể tạo tài khoản. Vui lòng thử lại sau.") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Chưa thể tạo tài khoản. Vui lòng thử lại sau.") from exc
     finally:
         if connection is not None:
             connection.close()
@@ -249,7 +296,7 @@ def get_me(user: AuthUser = Depends(require_roles("USER", "HOST", "ADMIN"))):
                        vm.connector_type, vm.battery_kwh, vm.max_kw
                 FROM vehicle v
                 JOIN vehicle_model vm ON vm.model_id = v.model_id
-                WHERE v.user_id = %s
+                WHERE v.user_id = %s AND v.archived_at IS NULL
                 ORDER BY v.is_default DESC, v.vehicle_id
                 """,
                 (user.user_id,),
@@ -261,7 +308,7 @@ def get_me(user: AuthUser = Depends(require_roles("USER", "HOST", "ADMIN"))):
             )
             user_row = cursor.fetchone()
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Could not load account vehicles") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không tải được danh sách xe của tài khoản.") from exc
     finally:
         if connection is not None:
             connection.close()
@@ -314,14 +361,14 @@ def update_profile(
                        vm.connector_type, vm.battery_kwh, vm.max_kw
                 FROM vehicle v
                 JOIN vehicle_model vm ON vm.model_id = v.model_id
-                WHERE v.user_id = %s
+                WHERE v.user_id = %s AND v.archived_at IS NULL
                 ORDER BY v.is_default DESC, v.vehicle_id
                 """,
                 (user.user_id,),
             )
             vehicles = cursor.fetchall()
     except Exception as exc:
-        raise HTTPException(status_code=500, detail="Không thể cập nhật thông tin tài khoản.") from exc
+        raise api_error(500, "ACCOUNT_UPDATE_FAILED", "Không thể cập nhật thông tin tài khoản.") from exc
     finally:
         if connection is not None:
             connection.close()
@@ -356,23 +403,12 @@ def change_password(
             )
             row = cursor.fetchone()
             if not row:
-                raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản người dùng.")
+                raise api_error(404, "USER_NOT_FOUND", "Không tìm thấy tài khoản người dùng.")
 
+            # Only the stored hash counts: an environment seed must not revive an old password.
             current_hash = row.get("password_hash")
-            configured = None
-            try:
-                configured = configured_password_hashes().get(user.email)
-            except Exception:
-                pass
-
-            valid = False
-            if current_hash and verify_password(body.current_password, current_hash):
-                valid = True
-            elif configured and verify_password(body.current_password, configured):
-                valid = True
-
-            if not valid:
-                raise HTTPException(status_code=400, detail="Mật khẩu hiện tại không chính xác.")
+            if not current_hash or not verify_password(body.current_password, current_hash):
+                raise api_error(400, "WRONG_PASSWORD", "Mật khẩu hiện tại không chính xác.")
 
             new_hash = hash_password(body.new_password)
             cursor.execute(
@@ -382,7 +418,7 @@ def change_password(
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=500, detail="Không thể đổi mật khẩu. Vui lòng thử lại sau.") from exc
+        raise api_error(500, "PASSWORD_CHANGE_FAILED", "Không thể đổi mật khẩu. Vui lòng thử lại sau.") from exc
     finally:
         if connection is not None:
             connection.close()

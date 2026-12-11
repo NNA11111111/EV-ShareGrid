@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import time, timedelta
+from datetime import datetime, time, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, field_validator, model_validator
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
 
-from backend.ai_contract import AIUpstreamError, trigger_cluster_reoptimize
+from backend import audit, host_report, tariff_book
+from backend.clock import SLOT, vn_iso
+from backend.errors import api_error
+from backend.jobs import enqueue_optimization, queued_fields
 from backend.auth import AuthUser, require_roles
-from backend.db import connect, dict_cursor
+from backend.db import connect, dict_cursor, transaction
+from backend.station_lifecycle import MAX_STATION_POWER_KW, StationEdit, edit_station, set_station_status
 
 
 router = APIRouter(prefix="/api/v1/host", tags=["Host Portal"])
@@ -35,7 +39,7 @@ class HostStationCreate(BaseModel):
     open_time: time = time(0)
     close_time: time = time(0)
     is_24h: bool = True
-    station_power_kw: float = Field(gt=0, le=100_000)
+    station_power_kw: float = Field(gt=0, le=MAX_STATION_POWER_KW)
     service_fee_vnd: float = Field(default=0, ge=0, le=10_000_000)
 
     @field_validator("name", "address", "province")
@@ -80,7 +84,19 @@ class HostPortCreate(BaseModel):
 
 
 class PortStatusPatch(BaseModel):
-    status: Literal["MAINTENANCE", "OFFLINE"]
+    status: Literal["ACTIVE", "MAINTENANCE", "OFFLINE"]
+    # Thời điểm dự kiến cổng hoạt động lại; chỉ dùng khi MAINTENANCE/OFFLINE, phải có múi giờ.
+    expected_back_at: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def validate_expected_back_at(self):
+        if self.expected_back_at is None:
+            return self
+        if self.status == "ACTIVE":
+            raise ValueError("expected_back_at chỉ dùng khi cổng MAINTENANCE hoặc OFFLINE")
+        if self.expected_back_at <= datetime.now(timezone.utc):
+            raise ValueError("expected_back_at phải ở tương lai")
+        return self
 
 
 @router.get("/stations")
@@ -88,19 +104,32 @@ def get_host_stations(user: AuthUser = Depends(require_roles("HOST"))):
     try:
         connection = connect()
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Station database is unavailable") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không truy cập được dữ liệu trạm. Vui lòng thử lại sau.") from exc
     try:
         with dict_cursor(connection) as cursor:
             cursor.execute(
                 """
-                SELECT s.station_id, s.cluster_id, s.name, s.address, s.status, s.verified,
-                       s.lat, s.lng, s.station_power_kw, COALESCE(p.ports, '[]') AS ports
+                SELECT s.station_id, s.cluster_id, s.name, s.address, s.province, s.area_label,
+                       s.status, s.verified, s.lat, s.lng, s.station_power_kw,
+                       s.supported_vehicle_type, s.is_24h,
+                       to_char(s.open_time, 'HH24:MI') AS open_time,
+                       to_char(s.close_time, 'HH24:MI') AS close_time,
+                       s.service_fee_vnd, s.max_session_minutes,
+                       to_char(
+                           s.expected_back_at AT TIME ZONE 'Asia/Ho_Chi_Minh',
+                           'YYYY-MM-DD"T"HH24:MI:SS"+07:00"'
+                       ) AS expected_back_at,
+                       COALESCE(p.ports, '[]') AS ports
                 FROM charging_station s
                 LEFT JOIN LATERAL (
                     SELECT jsonb_agg(jsonb_build_object(
                         'port_id', port_id, 'port_code', port_code, 'connector_type', connector_type,
                         'control_type', control_type, 'status', status,
-                        'min_power_kw', min_power_kw, 'max_power_kw', max_power_kw
+                        'min_power_kw', min_power_kw, 'max_power_kw', max_power_kw,
+                        'expected_back_at', to_char(
+                            expected_back_at AT TIME ZONE 'Asia/Ho_Chi_Minh',
+                            'YYYY-MM-DD"T"HH24:MI:SS"+07:00"'
+                        )
                     ) ORDER BY port_id) AS ports
                     FROM port
                     WHERE station_id = s.station_id
@@ -113,7 +142,7 @@ def get_host_stations(user: AuthUser = Depends(require_roles("HOST"))):
             rows = cursor.fetchall()
             return {"count": len(rows), "data": rows}
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Could not load host stations") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không tải được danh sách trạm.") from exc
     finally:
         connection.close()
 
@@ -126,7 +155,7 @@ def create_host_station(
     try:
         connection = connect()
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Station database is unavailable") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không truy cập được dữ liệu trạm. Vui lòng thử lại sau.") from exc
     try:
         with connection:
             with dict_cursor(connection) as cursor:
@@ -135,7 +164,7 @@ def create_host_station(
                     (body.cluster_id,),
                 )
                 if cursor.fetchone() is None:
-                    raise HTTPException(status_code=404, detail="Active grid cluster not found")
+                    raise api_error(404, "CLUSTER_NOT_FOUND", "Không tìm thấy cụm điều phối đang hoạt động.")
                 cursor.execute(
                     """
                     INSERT INTO charging_station (
@@ -154,23 +183,71 @@ def create_host_station(
                     (
                         body.cluster_id, user.user_id, body.name.strip(), body.address.strip(),
                         body.province.strip(), body.area_label, body.supported_vehicle_type,
-                        body.lat, body.lng, body.lat, body.lng, body.lat, body.lng,
+                        # lat, lng (cột) · lat (CASE) · lng, lat (ST_MakePoint(x=lng, y=lat))
+                        body.lat, body.lng, body.lat, body.lng, body.lat,
                         body.open_time, body.close_time, body.is_24h,
                         body.station_power_kw, body.service_fee_vnd,
                     ),
                 )
                 row = cursor.fetchone()
-                return {
+                created = {
                     "station_id": int(_value(row, "station_id", 0)),
                     "status": _value(row, "status", 1),
                     "verified": bool(_value(row, "verified", 2)),
                 }
+                audit.record(
+                    cursor, user, "STATION_CREATED", "charging_station", created["station_id"],
+                    new={**body.model_dump(), **created},
+                )
+                return created
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Could not create station") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không tạo được trạm.") from exc
     finally:
         connection.close()
+
+
+def _with_job(payload: dict, job_id: int | None) -> dict:
+    if job_id is None:
+        return {**payload, "optimization_status": None, "job_id": None, "reoptimize": None}
+    return {**payload, **queued_fields(job_id)}
+
+
+@router.patch("/stations/{station_id}")
+def edit_host_station(
+    station_id: int,
+    body: StationEdit,
+    user: AuthUser = Depends(require_roles("HOST")),
+):
+    """HOST sửa trạm của mình; trạm REJECTED được gửi duyệt lại (PENDING)."""
+    try:
+        with transaction() as connection, dict_cursor(connection) as cursor:
+            station, job_id = edit_station(cursor, user, station_id, body, owner_id=user.user_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không cập nhật được trạm.") from exc
+    return _with_job(station, job_id)
+
+
+@router.patch("/stations/{station_id}/status")
+def update_host_station_status(
+    station_id: int,
+    body: PortStatusPatch,
+    user: AuthUser = Depends(require_roles("HOST")),
+):
+    """Đặt cả trạm ACTIVE / MAINTENANCE / OFFLINE (kèm ``expected_back_at`` khi không ACTIVE)."""
+    try:
+        with transaction() as connection, dict_cursor(connection) as cursor:
+            station, affected, job_id = set_station_status(
+                cursor, user, station_id, body.status, body.expected_back_at, owner_id=user.user_id,
+            )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không cập nhật được trạng thái trạm.") from exc
+    return _with_job({**station, "affected_request_ids": affected}, job_id)
 
 
 @router.post("/stations/{station_id}/ports", status_code=201)
@@ -182,7 +259,7 @@ def add_host_port(
     try:
         connection = connect()
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Station database is unavailable") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không truy cập được dữ liệu trạm. Vui lòng thử lại sau.") from exc
     try:
         with connection:
             with dict_cursor(connection) as cursor:
@@ -191,7 +268,7 @@ def add_host_port(
                     (station_id, user.user_id),
                 )
                 if cursor.fetchone() is None:
-                    raise HTTPException(status_code=404, detail="Station not found")
+                    raise api_error(404, "STATION_NOT_FOUND", "Không tìm thấy trạm sạc.")
                 cursor.execute(
                     """
                     INSERT INTO port (station_id, port_code, connector_type, control_type, status, min_power_kw, max_power_kw)
@@ -204,13 +281,18 @@ def add_host_port(
                     ),
                 )
                 row = cursor.fetchone()
-                return {"port_id": int(_value(row, "port_id", 0)), "status": _value(row, "status", 1)}
+                created = {"port_id": int(_value(row, "port_id", 0)), "status": _value(row, "status", 1)}
+                audit.record(
+                    cursor, user, "PORT_CREATED", "port", created["port_id"],
+                    new={**body.model_dump(), "station_id": station_id, **created},
+                )
+                return created
     except HTTPException:
         raise
     except Exception as exc:
         if getattr(exc, "pgcode", None) == "23505":
-            raise HTTPException(status_code=409, detail="port_code already exists at this station") from exc
-        raise HTTPException(status_code=503, detail="Could not add station port") from exc
+            raise api_error(409, "PORT_CODE_TAKEN", "Mã cổng đã tồn tại ở trạm này.") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không thêm được cổng.") from exc
     finally:
         connection.close()
 
@@ -224,36 +306,49 @@ def update_host_port_status(
     try:
         connection = connect()
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Station database is unavailable") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không truy cập được dữ liệu trạm. Vui lòng thử lại sau.") from exc
     cluster_id = None
     try:
         with connection:
             with dict_cursor(connection) as cursor:
                 cursor.execute(
                     """
-                    UPDATE port p SET status = %s
-                    FROM charging_station s
-                    WHERE p.port_id = %s AND p.station_id = s.station_id AND s.owner_id = %s
-                    RETURNING p.port_id, p.status, s.cluster_id
+                    UPDATE port p SET status = %s, expected_back_at = %s
+                    FROM charging_station s,
+                         (SELECT port_id, status, expected_back_at FROM port WHERE port_id = %s FOR UPDATE) old
+                    WHERE p.port_id = old.port_id AND p.station_id = s.station_id AND s.owner_id = %s
+                    RETURNING p.port_id, p.status, p.expected_back_at, s.cluster_id,
+                              old.status AS old_status, old.expected_back_at AS old_expected_back_at
                     """,
-                    (body.status, port_id, user.user_id),
+                    (body.status, body.expected_back_at, port_id, user.user_id),
                 )
                 row = cursor.fetchone()
                 if row is None:
-                    raise HTTPException(status_code=404, detail="Port not found")
-                cluster_id = int(_value(row, "cluster_id", 2))
+                    raise api_error(404, "PORT_NOT_FOUND", "Không tìm thấy cổng.")
+                cluster_id = int(_value(row, "cluster_id", 3))
                 status = _value(row, "status", 1)
+                expected_back_at = _value(row, "expected_back_at", 2)
+                audit.record(
+                    cursor, user, "PORT_STATUS_CHANGED", "port", port_id,
+                    old={"status": _value(row, "old_status", 4),
+                         "expected_back_at": vn_iso(_value(row, "old_expected_back_at", 5))},
+                    new={"status": status, "expected_back_at": vn_iso(expected_back_at)},
+                )
+                job_id = enqueue_optimization(
+                    cursor, cluster_id, "PORT_RESTORED" if status == "ACTIVE" else "PORT_FAULT",
+                )
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Could not update port status") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không cập nhật được trạng thái cổng.") from exc
     finally:
         connection.close()
-    try:
-        result = trigger_cluster_reoptimize(cluster_id, trigger_type="PORT_FAULT")
-    except AIUpstreamError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-    return {"port_id": port_id, "status": status, "optimization_status": result.status.value}
+    return {
+        "port_id": port_id,
+        "status": status,
+        "expected_back_at": vn_iso(expected_back_at),
+        **queued_fields(job_id),
+    }
 
 
 @router.get("/stations/{station_id}/schedule")
@@ -264,7 +359,7 @@ def get_host_station_schedule(
     try:
         connection = connect()
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Station database is unavailable") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không truy cập được dữ liệu trạm. Vui lòng thử lại sau.") from exc
     try:
         with dict_cursor(connection) as cursor:
             cursor.execute(
@@ -272,7 +367,7 @@ def get_host_station_schedule(
                 (station_id, user.user_id),
             )
             if cursor.fetchone() is None:
-                raise HTTPException(status_code=404, detail="Station not found")
+                raise api_error(404, "STATION_NOT_FOUND", "Không tìm thấy trạm sạc.")
             cursor.execute(
                 """
                 SELECT sc.schedule_id, sc.request_id, sc.port_id, sc.slot_start,
@@ -291,7 +386,7 @@ def get_host_station_schedule(
                     "request_id": int(row["request_id"]),
                     "port_id": int(row["port_id"]),
                     "slot_start": row["slot_start"].isoformat(),
-                    "slot_end": (row["slot_start"] + timedelta(minutes=15)).isoformat(),
+                    "slot_end": (row["slot_start"] + SLOT).isoformat(),
                     "power_kw": float(row["power_kw"]),
                     "version": int(row["version"]),
                 }
@@ -301,6 +396,41 @@ def get_host_station_schedule(
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Could not load station schedule") from exc
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Không tải được lịch của trạm.") from exc
     finally:
         connection.close()
+
+
+@router.get("/reports/monthly")
+def get_host_monthly_report(
+    station_id: int = Query(gt=0),
+    month: str = Query(pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+    format: Literal["json", "csv"] = "json",
+    user: AuthUser = Depends(require_roles("HOST")),
+):
+    """Báo cáo tháng của một trạm thuộc HOST (chỉ đọc); ``format=csv`` trả file CSV."""
+    try:
+        connection = connect()
+    except Exception as exc:
+        raise api_error(503, "DATABASE_UNAVAILABLE", "Cơ sở dữ liệu đang tạm không truy cập được.") from exc
+    try:
+        with dict_cursor(connection) as cursor:
+            try:
+                report = host_report.monthly(cursor, station_id, user.user_id, month)
+            except tariff_book.TariffUnavailableError as exc:
+                raise api_error(
+                    409, "TARIFF_UNAVAILABLE", f"Không tính được tiền điện: {exc}",
+                    station_id=station_id, month=month,
+                ) from exc
+    finally:
+        connection.close()
+    if report is None:
+        raise api_error(404, "STATION_NOT_FOUND", "Không tìm thấy trạm sạc.", station_id=station_id)
+    if format == "csv":
+        filename = f"bao-cao-tram-{station_id}-{month}.csv"
+        return Response(
+            content="﻿" + host_report.to_csv(report),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+    return report

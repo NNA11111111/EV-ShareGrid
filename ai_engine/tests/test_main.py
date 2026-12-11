@@ -54,9 +54,14 @@ def test_schema_error() -> None:
 
 
 def test_solver_error(monkeypatch) -> None:
-    """Worker lỗi phải trả lịch LLF có thể sử dụng."""
+    """Worker lỗi phải trả lịch LLF có thể sử dụng.
+
+    Tiến trình con phải import module test này (pytest, TestClient...) trước khi gọi
+    fail_solver; ngân sách 5 s có lúc hết trước khi đó khi máy bận, làm kết quả thành
+    TIME_BUDGET_EXHAUSTED. Ngân sách 60 s để hạn chót HTTP không bao giờ chen vào: kết quả
+    chỉ còn phụ thuộc lỗi của bộ giải."""
     monkeypatch.setattr(main,"SOLVER_ENTRY",__name__+":fail_solver")
-    body=client.post("/ai/optimize",json=snapshot()).json()
+    body=client.post("/ai/optimize",json=dict(snapshot(),time_budget_ms=60_000)).json()
     assert (body["status"],body["algorithm"])==("FALLBACK","LLF")
     assert body["fallback_reason"] == "SOLVER_ERROR"
     assert body["schedules"]
