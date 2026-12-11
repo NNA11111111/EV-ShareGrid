@@ -427,7 +427,8 @@ def test_seeded_catalog_hides_pending_stations_and_rejects_motorbike_at_a_statio
         cursor.execute(
             """
             SELECT s.station_id FROM charging_station s
-            WHERE s.status = 'ACTIVE' AND s.verified AND s.supported_vehicle_type = 'ALL'
+            -- Catalog EV-A02 suy loại xe từ cổng: trạm không có AC_HOME là trạm CAR.
+            WHERE s.status = 'ACTIVE' AND s.verified
               AND EXISTS (SELECT 1 FROM port p WHERE p.station_id = s.station_id AND p.connector_type = 'CCS2')
               AND NOT EXISTS (SELECT 1 FROM port p WHERE p.station_id = s.station_id
                               AND p.connector_type = 'AC_HOME')

@@ -1,0 +1,43 @@
+station_id,connector_type,control_type,min_power_kw,max_power_kw,so_cong,danh_cho,phan_vung,source_type,ly_do_gia_dinh
+2,CCS2,CONTINUOUS,2.0,120.0,20,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+2,CCS2,CONTINUOUS,2.0,60.0,6,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+2,CCS2,CONTINUOUS,2.0,20.0,4,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+2,AC_HOME,ON_OFF_SWITCH,1.0,1.0,31,XE_MAY,XE_MAY,SIMULATED,"Ổ cắm thông thường 3,5 kW niêm yết, nguồn không ghi loại xe; giả định phục vụ xe máy (AC_HOME, bật/tắt 1,0 kW theo bộ sạc 1.000 W của xe máy VinFast trong vehicle_model)."
+3,CCS2,CONTINUOUS,2.0,120.0,20,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+3,CCS2,CONTINUOUS,2.0,20.0,5,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+3,AC_HOME,ON_OFF_SWITCH,1.0,1.0,25,XE_MAY,XE_MAY,SIMULATED,"Ổ cắm thông thường 3,5 kW niêm yết, nguồn không ghi loại xe; giả định phục vụ xe máy (AC_HOME, bật/tắt 1,0 kW theo bộ sạc 1.000 W của xe máy VinFast trong vehicle_model)."
+5,CCS2,CONTINUOUS,2.0,120.0,18,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+5,CCS2,CONTINUOUS,2.0,60.0,2,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+5,AC_HOME,ON_OFF_SWITCH,1.0,1.0,18,XE_MAY,XE_MAY,SIMULATED,"Ổ cắm thông thường 3,5 kW niêm yết, nguồn không ghi loại xe; giả định phục vụ xe máy (AC_HOME, bật/tắt 1,0 kW theo bộ sạc 1.000 W của xe máy VinFast trong vehicle_model)."
+6,CCS2,CONTINUOUS,2.0,120.0,16,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+6,CCS2,CONTINUOUS,2.0,60.0,2,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+6,Type2,CONTINUOUS,1.4,7.0,8,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+6,AC_HOME,ON_OFF_SWITCH,1.0,1.0,8,XE_MAY,XE_MAY,SIMULATED,"Ổ cắm thông thường 3,5 kW niêm yết, nguồn không ghi loại xe; giả định phục vụ xe máy (AC_HOME, bật/tắt 1,0 kW theo bộ sạc 1.000 W của xe máy VinFast trong vehicle_model)."
+8,CCS2,CONTINUOUS,2.0,120.0,14,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+8,CCS2,CONTINUOUS,2.0,60.0,2,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+8,AC_HOME,ON_OFF_SWITCH,1.0,1.0,16,XE_MAY,XE_MAY,SIMULATED,"Ổ cắm thông thường 3,5 kW niêm yết, nguồn không ghi loại xe; giả định phục vụ xe máy (AC_HOME, bật/tắt 1,0 kW theo bộ sạc 1.000 W của xe máy VinFast trong vehicle_model)."
+9,CCS2,CONTINUOUS,2.0,120.0,12,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+9,CCS2,CONTINUOUS,2.0,60.0,4,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+9,AC_HOME,ON_OFF_SWITCH,1.0,1.0,6,XE_MAY,XE_MAY,SIMULATED,"Ổ cắm thông thường 3,5 kW niêm yết, nguồn không ghi loại xe; giả định phục vụ xe máy (AC_HOME, bật/tắt 1,0 kW theo bộ sạc 1.000 W của xe máy VinFast trong vehicle_model)."
+11,CCS2,CONTINUOUS,2.0,120.0,8,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+11,CCS2,CONTINUOUS,2.0,60.0,2,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+11,Type2,CONTINUOUS,1.4,7.0,2,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+12,CCS2,CONTINUOUS,2.0,120.0,6,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+12,CCS2,CONTINUOUS,2.0,30.0,1,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+12,Type2,CONTINUOUS,1.4,7.0,6,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+13,CCS2,CONTINUOUS,2.0,150.0,10,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+14,CCS2,CONTINUOUS,2.0,120.0,8,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+14,CCS2,CONTINUOUS,2.0,60.0,2,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+15,CCS2,CONTINUOUS,2.0,60.0,8,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+15,Type2,CONTINUOUS,1.4,7.0,8,O_TO,O_TO,SIMULATED,Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.
+20,CCS2,CONTINUOUS,2.0,120.0,1,O_TO,O_TO,SIMULATED,"EV MAP chỉ ghi loại sạc và công suất, chưa có số cổng; giả định 1 cổng CCS2 để trạm đặt được trong demo."
+21,CCS2,CONTINUOUS,2.0,120.0,1,O_TO,O_TO,SIMULATED,"EV MAP chỉ ghi loại sạc và công suất, chưa có số cổng; giả định 1 cổng CCS2 để trạm đặt được trong demo."
+22,CCS2,CONTINUOUS,2.0,250.0,1,O_TO,O_TO,SIMULATED,"EV MAP chỉ ghi loại sạc và công suất, chưa có số cổng; giả định 1 cổng CCS2 để trạm đặt được trong demo. Trang ghi 250–360 kW; lấy 250 kW."
+26,CCS2,CONTINUOUS,2.0,120.0,1,O_TO,O_TO,SIMULATED,"EV MAP chỉ ghi loại sạc và công suất, chưa có số cổng; giả định 1 cổng CCS2 để trạm đặt được trong demo."
+901,Type2,CONTINUOUS,1.4,11.0,16,O_TO,O_TO,SIMULATED,Cấu hình bãi demo: Bãi xe Campus mẫu (Mô phỏng)
+901,AC_HOME,ON_OFF_SWITCH,1.0,1.0,40,XE_MAY,XE_MAY,SIMULATED,Cấu hình bãi demo: Bãi xe Campus mẫu (Mô phỏng)
+902,Type2,CONTINUOUS,1.4,7.4,8,O_TO,O_TO,SIMULATED,Cấu hình bãi demo: Bãi xe cơ quan mẫu (Mô phỏng)
+902,AC_HOME,ON_OFF_SWITCH,1.0,1.0,20,XE_MAY,XE_MAY,SIMULATED,Cấu hình bãi demo: Bãi xe cơ quan mẫu (Mô phỏng)
+903,AC_HOME,ON_OFF_SWITCH,1.0,1.0,50,XE_MAY,XE_MAY,SIMULATED,Cấu hình bãi demo: Bãi xe máy mẫu (Mô phỏng)
+904,Type2,CONTINUOUS,1.4,7.4,12,O_TO,O_TO,SIMULATED,Cấu hình bãi demo: Bãi xe chung cư mẫu (Mô phỏng)
+904,AC_HOME,ON_OFF_SWITCH,1.0,1.0,30,XE_MAY,XE_MAY,SIMULATED,Cấu hình bãi demo: Bãi xe chung cư mẫu (Mô phỏng)

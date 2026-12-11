@@ -1,17 +1,34 @@
 # scripts/import_catalog.py
 """
-Script làm sạch & nạp dữ liệu Catalog gốc (G2: TASK-12)
-Từ dữ liệu khảo sát thực tế của Ánh:
- - docs/dataofanh/task1.xlsx (19 dòng xe điện thực tế: VinFast, BYD, Hyundai, Wuling)
- - docs/dataofanh/EV_ShareGrid_TASK02_ChargingStations_DaNang_Plus4Cities_2026-11-18.xlsx (107 trạm sạc Đà Nẵng + 4 TP lớn)
-Tác giả: Thắng (thangchien1607@gmail.com)
+Làm sạch & nạp catalog (G2: TASK-12, viết lại theo EV-A02 ngày 11/12/2026).
+
+Nguồn:
+ - docs/dataofanh/task1.xlsx: 19 mẫu xe điện thực tế.
+ - data/catalog/survey_raw_*.csv (SURVEY_RAW): 107 trạm khảo sát + cổng niêm yết, không suy đoán.
+ - data/catalog/demo_seed_*.csv (DEMO_SEED): HOST demo, bãi demo, cấu hình cổng giả định; mọi dòng SIMULATED.
+ Hai bảng nguồn dựng bằng `scripts/build_catalog_sources.py`.
+
+Quy tắc chính:
+ - Một cổng (`port`) = một chỗ sạc được MỘT xe cùng lúc. Cổng khảo sát lấy từ `so_xe_sac_cung_luc`,
+   không từ số đầu dây hay `listed_port_count`. Thiếu số này thì dùng cấu hình DEMO_SEED (nhãn SIMULATED).
+ - `station_power_kw`: dùng `cong_suat_toan_tram_kw` khi có; không có thì = tổng kW các cổng, nhãn ASSUMED.
+   Không bao giờ suy từ kW của một cổng.
+ - Giờ mở cửa: giao của giờ trạm và giờ tòa nhà; `KHONG_RO`/trống thì 24h, nhãn ASSUMED.
+ - ACTIVE khi `trang_thai_thuc_te = DANG_HOAT_DONG`, có tọa độ, có ≥ 1 dòng cổng ô tô và có cổng trong hệ thống.
+   `verified = TRUE` khi nguồn là TAI_CHO/NHA_VAN_HANH, hoặc khi DEMO_SEED ghi "ADMIN duyệt cho demo".
+ - Ô kiểu ngày trong cột số (lỗi 7.2 → 07/02) dừng import với thông báo lỗi, không nhập im lặng.
+Tác giả gốc: Thắng (thangchien1607@gmail.com)
 """
 
 import argparse
+import datetime as dt
+import json
 import math
 import os
+import re
 import sys
 from contextlib import closing
+
 import pandas as pd
 import psycopg2
 from psycopg2.extras import execute_values
@@ -21,7 +38,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from backend.migrations import sync_id_sequences  # noqa: E402
-from scripts.demo_seed import seed_demo_catalog  # noqa: E402
+from scripts.demo_seed import DEMO_HOSTS, seed_demo_catalog  # noqa: E402
 
 # Bảng nạp ID tường minh -> cột khóa; sequence phải được đẩy lên sau seed.
 SEEDED_ID_KEYS = {
@@ -44,6 +61,7 @@ DB_CONFIG = {
 
 BASE_DIR = ROOT_DIR
 DATA_DIR = os.path.join(BASE_DIR, "data")
+CATALOG_DIR = os.path.join(DATA_DIR, "catalog")
 DOCS_DIR = os.path.join(BASE_DIR, "docs")
 DATAOFANH_DIR = os.path.join(DOCS_DIR, "dataofanh")
 CONNECTOR_ALIASES = {
@@ -51,7 +69,11 @@ CONNECTOR_ALIASES = {
     "AC_HOME_VINFAST_ADAPTER": "AC_HOME",
 }
 CONNECTOR_TYPES = {"CCS2", "Type2", "CHAdeMO", "AC_HOME"}
-TARIFF_SOURCE_REF = "QĐ 2892/QĐ-BCT & QĐ 963/QĐ-BCT (EVN, hiệu lực 01/11/2026)"
+SURVEY_CONNECTORS = {"CCS2": "CCS2", "Type2": "Type2", "CHAdeMO": "CHAdeMO", "O_CAM_XE_MAY": "AC_HOME"}
+CONFIRMED_SOURCES = {"TAI_CHO", "NHA_VAN_HANH"}
+# Đối chiếu EV-A01 (docs/EV_A01_xac_minh.md): khung giờ đã đọc bản gốc QĐ 963; đơn giá QĐ 2892
+# mới có nguồn báo chí nên chưa gắn REAL. Cột tariff_window.source_ref tối đa 100 ký tự.
+TARIFF_SOURCE_REF = "Giờ: QĐ 963/QĐ-BCT Đ1 (bản gốc); giá: QĐ 2892/QĐ-BCT PL 3.2.2 (báo chí, chưa đối chiếu PL)"
 TARIFF_VALID_FROM = "2026-11-01"
 DEMO_TARIFF_WINDOWS = (
     ("MON_SAT", "OFF_PEAK", "00:00", "06:00", 1620),
@@ -61,12 +83,79 @@ DEMO_TARIFF_WINDOWS = (
     ("SUNDAY", "OFF_PEAK", "00:00", "06:00", 1620),
     ("SUNDAY", "NORMAL", "06:00", "24:00", 2700),
 )
+BASE_USERS = (
+    ('ADMIN', 'Quản trị Hệ thống ShareGrid', 'admin@sharegrid.vn', '0901000001', 100.00),
+    ('HOST', 'Nguyễn Văn Chủ Trạm (Đà Nẵng)', 'host1@sharegrid.vn', '0901000002', 98.50),
+    ('USER', 'Trần Thị Khách Hàng', 'user1@sharegrid.vn', '0901000003', 95.00),
+)
+DEFAULT_OWNER = "host1@sharegrid.vn"
+PORT_ID_BASE = 100000  # Tránh trùng port_id 1001–1418 của catalog cũ khi nạp lại DB cũ.
+VEHICLE_NUMERIC = ("battery_kwh", "max_kw", "max_ac_kw", "max_dc_kw", "standard_charger_kw")
+STATION_NUMERIC = ("so_o_to_sac_cung_luc_toi_da", "cong_suat_toan_tram_kw", "gia_sac_vnd_kwh",
+                   "lat_xac_nhan", "lng_xac_nhan", "lat_tham_khao", "lng_tham_khao")
+PORT_NUMERIC = ("cong_suat_kw", "so_luong", "so_xe_sac_cung_luc")
+DEMO_PORT_NUMERIC = ("min_power_kw", "max_power_kw", "so_cong")
+DATE_TEXT = re.compile(
+    r"^\s*(\d{4}-\d{1,2}-\d{1,2}([ T]\d{1,2}:\d{2}(:\d{2})?)?|\d{1,2}/\d{1,2}/\d{2,4})\s*$"
+)
+TIME_TEXT = re.compile(r"(\d{1,2})[:h](\d{2})")
+
+
+class CatalogDataError(ValueError):
+    """Dữ liệu nguồn sai định dạng; import dừng thay vì nhập im lặng."""
 
 
 def _configure_console_encoding():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
+
+
+def _blank(value):
+    return value is None or (isinstance(value, float) and math.isnan(value)) or (
+        isinstance(value, str) and not value.strip())
+
+
+def ensure_no_date_cells(frame, columns, source):
+    """Báo lỗi khi cột số chứa ô kiểu ngày (Excel đổi 7.2 thành 07/02) thay vì nhập sai."""
+    errors = []
+    for column in columns:
+        if column not in frame:
+            continue
+        for index, value in frame[column].items():
+            is_date = isinstance(value, (dt.date, dt.datetime, pd.Timestamp))
+            if is_date or (isinstance(value, str) and DATE_TEXT.match(value)):
+                errors.append(f"dòng {index + 2}, cột {column}: {value!r}")
+    if errors:
+        raise CatalogDataError(
+            f"{source}: ô kiểu ngày trong cột số (lỗi 'số thành ngày', ví dụ 7.2 → 07/02). "
+            f"Sửa ô về số rồi chạy lại: " + "; ".join(errors[:10])
+        )
+
+
+def read_xlsx_sheet(path, sheet):
+    """Đọc sheet giữ nguyên kiểu ô (ô ngày vẫn là datetime để kiểm tra được)."""
+    import openpyxl
+
+    workbook = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    rows = workbook[sheet].iter_rows(values_only=True)
+    header = list(next(rows))
+    keep = [i for i, name in enumerate(header) if name is not None]
+    data = [[row[i] for i in keep] for row in rows if any(cell is not None for cell in row)]
+    workbook.close()
+    return pd.DataFrame(data, columns=[header[i] for i in keep], dtype=object)
+
+
+def _read_catalog_csv(name, numeric=()):
+    frame = pd.read_csv(os.path.join(CATALOG_DIR, name), dtype=str, keep_default_na=False)
+    ensure_no_date_cells(frame, numeric, f"data/catalog/{name}")
+    for column in numeric:
+        if column in frame:
+            try:
+                frame[column] = pd.to_numeric(frame[column].replace("", None))
+            except (ValueError, TypeError) as exc:
+                raise CatalogDataError(f"data/catalog/{name}: cột {column} có giá trị không phải số ({exc}).") from exc
+    return frame
 
 
 def normalize_connector_type(value):
@@ -77,284 +166,322 @@ def normalize_connector_type(value):
     return connector_type, source_value if source_value != connector_type else None
 
 
-def clean_and_extract_catalogs():
-    _configure_console_encoding()
-    import openpyxl
+def _number(value, default=None):
+    return default if _blank(value) else float(value)
 
-    print("🚀 Bắt đầu đọc & làm sạch dữ liệu từ docs/dataofanh...")
-    os.makedirs(DATA_DIR, exist_ok=True)
 
-    # 1. Làm sạch danh mục mẫu xe từ docs/dataofanh/task1.xlsx
+def clean_vehicle_models():
     task1_path = os.path.join(DATAOFANH_DIR, "task1.xlsx")
-    wb_vehicle = openpyxl.load_workbook(task1_path, data_only=True)
-    ws_v = wb_vehicle["vehicle_model"]
-    v_headers = [cell for cell in next(ws_v.iter_rows(values_only=True))]
-    v_rows = list(ws_v.iter_rows(values_only=True))[1:]
-
+    frame = read_xlsx_sheet(task1_path, "vehicle_model")
+    ensure_no_date_cells(frame, VEHICLE_NUMERIC, "docs/dataofanh/task1.xlsx")
     cleaned_models = []
-    for idx, r in enumerate(v_rows, start=1):
-        m = dict(zip(v_headers, r))
+    for idx, m in enumerate(frame.to_dict("records"), start=1):
         connector, source_connector = normalize_connector_type(m.get("connector_type"))
         raw_note = m.get("data_note")
-        data_note = "" if pd.isna(raw_note) else str(raw_note).strip()
+        data_note = "" if _blank(raw_note) else str(raw_note).strip()
         if source_connector:
-            alias_note = (
-                f"Chuẩn đầu nối nguồn {source_connector} được chuẩn hóa thành {connector}."
-            )
+            alias_note = f"Chuẩn đầu nối nguồn {source_connector} được chuẩn hóa thành {connector}."
             data_note = " ".join(part for part in (data_note, alias_note) if part)
-        # Xử lý các giá trị số
-        battery_kwh = float(m["battery_kwh"]) if m.get("battery_kwh") is not None else 40.0
-        max_kw = float(m["max_kw"]) if m.get("max_kw") is not None else 60.0
-        max_ac = float(m["max_ac_kw"]) if m.get("max_ac_kw") is not None else None
-        max_dc = float(m["max_dc_kw"]) if m.get("max_dc_kw") is not None else None
-        std_charger = float(m["standard_charger_kw"]) if m.get("standard_charger_kw") is not None else None
-
         cleaned_models.append({
             "model_id": idx,
-            "brand": m.get("brand", "VinFast"),
-            "model_name": m.get("model_name", "Unknown"),
-            "vehicle_type": m.get("vehicle_type", "CAR"),
+            "brand": m.get("brand") or "VinFast",
+            "model_name": m.get("model_name") or "Unknown",
+            "vehicle_type": m.get("vehicle_type") or "CAR",
             "connector_type": connector,
-            "source_type": m.get("source_type", "REAL"),
-            "source_ref": m.get("source_ref", ""),
-            "battery_kwh": battery_kwh,
-            "max_kw": max_kw,
-            "max_ac_kw": max_ac,
-            "max_dc_kw": max_dc,
-            "standard_charger_kw": std_charger,
-            "data_note": data_note
+            "source_type": m.get("source_type") or "REAL",
+            "source_ref": m.get("source_ref") or "",
+            "battery_kwh": _number(m.get("battery_kwh"), 40.0),
+            "max_kw": _number(m.get("max_kw"), 60.0),
+            "max_ac_kw": _number(m.get("max_ac_kw")),
+            "max_dc_kw": _number(m.get("max_dc_kw")),
+            "standard_charger_kw": _number(m.get("standard_charger_kw")),
+            "data_note": data_note,
         })
+    return pd.DataFrame(cleaned_models)
 
-    df_models = pd.DataFrame(cleaned_models)
-    df_models.to_csv(os.path.join(DATA_DIR, "vehicle_model_cleaned.csv"), index=False, encoding="utf-8")
-    print(f"✅ Đã làm sạch & xuất 19 mẫu xe thực tế -> {os.path.join(DATA_DIR, 'vehicle_model_cleaned.csv')}")
 
-    # 2. Làm sạch danh mục trạm sạc từ docs/dataofanh/EV_ShareGrid_TASK02_ChargingStations_DaNang_Plus4Cities_2026-11-18.xlsx
-    task2_path = os.path.join(DATAOFANH_DIR, "EV_ShareGrid_TASK02_ChargingStations_DaNang_Plus4Cities_2026-11-18.xlsx")
-    wb_station = openpyxl.load_workbook(task2_path, data_only=True)
-    ws_s = wb_station["charging_station"]
-    s_headers = [cell for cell in next(ws_s.iter_rows(values_only=True))]
-    s_rows = list(ws_s.iter_rows(values_only=True))[1:]
+def assign_cluster(province, address):
+    """Cụm điều phối theo tỉnh/địa chỉ (cấu hình dự án, không phải dữ liệu EVN)."""
+    if province == "Hà Nội":
+        return 3
+    if province in ("TP. Hồ Chí Minh", "TP.HCM"):
+        return 4
+    if province == "Đà Nẵng" and any(k in address for k in ("Sơn Trà", "Ngũ Hành Sơn", "Hòa Hải", "Hòa Quý")):
+        return 2
+    return 1
 
-    cleaned_stations = []
-    cleaned_ports = []
-    port_id_counter = 1001
-    # Danh sách trạm ACTIVE của catalog demo trước khi bổ sung tọa độ tham khảo.
-    demo_active_station_ids = {2, 3, 5, 6, 8, 9, 11, 12, 13, 14, 15, 20, 21, 22, 26}
 
-    for r in s_rows:
-        st = dict(zip(s_headers, r))
-        station_id = int(st["station_id"])
-        name = str(st.get("name") or f"Trạm sạc #{station_id}")
-        address = str(st.get("address") or "")
-        province = str(st.get("province") or "Đà Nẵng")
-        lat = float(st["lat"]) if pd.notnull(st.get("lat")) else None
-        lng = float(st["lng"]) if pd.notnull(st.get("lng")) else None
+def parse_time(value):
+    if _blank(value):
+        return None
+    match = TIME_TEXT.search(str(value))
+    if not match:
+        raise CatalogDataError(f"Giờ không đúng dạng HH:MM: {value!r}")
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if hour == 24 and minute == 0:
+        return "23:59"
+    if not (0 <= hour < 24 and 0 <= minute < 60):
+        raise CatalogDataError(f"Giờ ngoài khoảng 00:00–23:59: {value!r}")
+    return f"{hour:02d}:{minute:02d}"
 
-        # Gán cụm lưới điện cluster_id dựa theo vị trí & tỉnh thành
-        if province == "Hà Nội":
-            cluster_id = 3
-        elif province in ["TP. Hồ Chí Minh", "TP.HCM"]:
-            cluster_id = 4
-        elif province == "Đà Nẵng":
-            # Sơn Trà & Ngũ Hành Sơn thuộc Cụm 2, còn lại thuộc Cụm 1
-            if any(k in address for k in ["Sơn Trà", "Ngũ Hành Sơn", "Hòa Hải", "Hòa Quý"]):
-                cluster_id = 2
-            else:
-                cluster_id = 1
+
+def parse_hours_range(text):
+    """Lấy khoảng giờ đầu tiên dạng 'HH:MM–HH:MM' trong một chuỗi mô tả (ví dụ 'TTTM 09:30–22:00')."""
+    if _blank(text):
+        return None
+    found = TIME_TEXT.findall(str(text))
+    if len(found) < 2:
+        return None
+    return parse_time(":".join(found[0])), parse_time(":".join(found[1]))
+
+
+def resolve_open_hours(station):
+    """Trả (open_time, close_time, is_24h, nhãn) theo quy tắc mục 3.5 kế hoạch EV-A02."""
+    reliability = station.get("muc_do_tin_cay") or "KHONG_RO"
+    flag = (station.get("mo_24h") or "").strip().upper()
+    building = parse_hours_range(station.get("gio_toa_nha_hoac_bai_xe"))
+    if flag == "CO":
+        hours, label = None, reliability
+    elif flag == "KHONG":
+        opening, closing_time = parse_time(station.get("gio_mo")), parse_time(station.get("gio_dong"))
+        if not (opening and closing_time):
+            raise CatalogDataError(f"Trạm {station.get('station_id')}: mo_24h=KHONG nhưng thiếu gio_mo/gio_dong.")
+        hours, label = (opening, closing_time), reliability
+    else:
+        return "00:00", "23:59", True, "ASSUMED"
+    if building:
+        if hours is None:
+            hours = building
+        elif hours[0] < hours[1] and building[0] < building[1]:
+            hours = (max(hours[0], building[0]), min(hours[1], building[1]))
+            if hours[0] >= hours[1]:
+                raise CatalogDataError(f"Trạm {station.get('station_id')}: giờ trạm và giờ tòa nhà không giao nhau.")
+    if hours is None:
+        return "00:00", "23:59", True, label
+    return hours[0], hours[1], False, label
+
+
+def _survey_port_groups(rows):
+    """Nhóm cổng từ Cong_sac đã tra: chỉ dòng có so_xe_sac_cung_luc và loại đầu hệ thống hỗ trợ."""
+    groups = []
+    for row in rows:
+        simultaneous, listed = row.get("so_xe_sac_cung_luc"), row.get("so_luong")
+        if _blank(simultaneous):
+            continue
+        simultaneous = int(simultaneous)
+        if not _blank(listed) and simultaneous > int(listed):
+            raise CatalogDataError(
+                f"Trạm {row['station_id']}: so_xe_sac_cung_luc={simultaneous} > so_luong={int(listed)}.")
+        connector = SURVEY_CONNECTORS.get(str(row.get("loai_dau")).strip())
+        if connector is None or simultaneous <= 0:
+            continue
+        kw = float(row["cong_suat_kw"])
+        on_off = connector == "AC_HOME"
+        groups.append({
+            "connector_type": connector, "control_type": "ON_OFF_SWITCH" if on_off else "CONTINUOUS",
+            "min_power_kw": kw if on_off else (2.0 if connector in ("CCS2", "CHAdeMO") else 1.4),
+            "max_power_kw": kw, "count": simultaneous, "source_type": "SURVEY",
+        })
+    return groups
+
+
+def _demo_port_groups(rows):
+    return [{
+        "connector_type": row["connector_type"], "control_type": row["control_type"],
+        "min_power_kw": float(row["min_power_kw"]), "max_power_kw": float(row["max_power_kw"]),
+        "count": int(row["so_cong"]), "source_type": "SIMULATED",
+    } for row in rows]
+
+
+def _vehicle_type(groups, fallback):
+    car = any(g["connector_type"] != "AC_HOME" for g in groups)
+    bike = any(g["connector_type"] == "AC_HOME" for g in groups)
+    if car and bike:
+        return "ALL"
+    if car:
+        return "CAR"
+    if bike:
+        return "MOTORBIKE"
+    return fallback if fallback in ("CAR", "MOTORBIKE") else "ALL"
+
+
+def _expand_ports(station_id, groups, active):
+    ports = []
+    for group in groups:
+        for _ in range(group["count"]):
+            seq = len(ports) + 1
+            ports.append({
+                "port_id": PORT_ID_BASE + station_id * 1000 + seq,
+                "station_id": station_id,
+                "port_code": f"P{seq}",
+                "connector_type": group["connector_type"],
+                "control_type": group["control_type"],
+                "status": "ACTIVE" if active else "MAINTENANCE",
+                "min_power_kw": group["min_power_kw"],
+                "max_power_kw": group["max_power_kw"],
+                "source_type": group["source_type"],
+            })
+    if len(ports) > 999:
+        raise CatalogDataError(f"Trạm {station_id} có hơn 999 cổng; cần đổi cách đánh port_id.")
+    return ports
+
+
+def _service_fee(listed_max_kw):
+    return 10000.0 if (listed_max_kw and listed_max_kw >= 60) else 5000.0
+
+
+def build_station_catalog(survey_stations, survey_ports, demo_stations, demo_overrides, demo_ports):
+    """Gộp SURVEY_RAW + DEMO_SEED thành bảng trạm/cổng của hệ thống, kèm nhãn nguồn từng trường."""
+    ports_by_station, demo_by_station = {}, {}
+    for row in survey_ports.to_dict("records"):
+        ports_by_station.setdefault(int(row["station_id"]), []).append(row)
+    for row in demo_ports.to_dict("records"):
+        demo_by_station.setdefault(int(row["station_id"]), []).append(row)
+    overrides = {int(r["station_id"]): r for r in demo_overrides.to_dict("records")}
+
+    stations, ports = [], []
+    for st in survey_stations.to_dict("records"):
+        sid = int(st["station_id"])
+        survey_rows = ports_by_station.get(sid, [])
+        groups = _survey_port_groups(survey_rows)
+        ports_label = "SURVEY" if groups else None
+        if not groups and sid in demo_by_station:
+            groups, ports_label = _demo_port_groups(demo_by_station[sid]), "SIMULATED"
+        lat = st["lat_xac_nhan"] if not _blank(st["lat_xac_nhan"]) else st["lat_tham_khao"]
+        lng = st["lng_xac_nhan"] if not _blank(st["lng_xac_nhan"]) else st["lng_tham_khao"]
+        has_coords = not (_blank(lat) or _blank(lng)) and math.isfinite(float(lat)) and math.isfinite(float(lng))
+        has_car_row = any(r.get("danh_cho") == "O_TO" for r in survey_rows)
+        reliability = st.get("muc_do_tin_cay") or "KHONG_RO"
+        active = (st.get("trang_thai_thuc_te") == "DANG_HOAT_DONG" and has_coords and has_car_row and bool(groups))
+        override = overrides.get(sid)
+        demo_approved = bool(override) and str(override.get("admin_duyet_demo")).upper() == "TRUE"
+        verified = active and (reliability in CONFIRMED_SOURCES or demo_approved)
+        open_time, close_time, is_24h, hours_label = resolve_open_hours(st)
+        station_ports = _expand_ports(sid, groups, active)
+        if not _blank(st.get("cong_suat_toan_tram_kw")) and float(st["cong_suat_toan_tram_kw"]) > 0:
+            station_power_kw, power_label = float(st["cong_suat_toan_tram_kw"]), reliability
+            power_note = "station_power_kw theo cong_suat_toan_tram_kw khảo sát."
         else:
-            cluster_id = 1  # Mặc định cụm 1 cho các trạm vệ tinh
-
-        has_coords = (
-            lat is not None
-            and lng is not None
-            and math.isfinite(lat)
-            and math.isfinite(lng)
-        )
-        verified = station_id in demo_active_station_ids and has_coords
-        status = "ACTIVE" if verified else "PENDING"
-
-        # Xác định trần công suất station_power_kw
-        listed_max_port_kw = (
-            float(st["listed_max_port_kw"])
-            if pd.notnull(st.get("listed_max_port_kw"))
-            else None
-        )
-        listed_port_count = (
-            int(st["listed_port_count"])
-            if pd.notnull(st.get("listed_port_count"))
-            else None
-        )
-        supported_type = st.get("supported_vehicle_type") or "ALL"
-
-        if listed_max_port_kw is not None:
-            if listed_max_port_kw >= 150:
-                station_power_kw = 350.0
-            elif listed_max_port_kw >= 120:
-                station_power_kw = 250.0
-            elif listed_max_port_kw >= 60:
-                station_power_kw = 120.0
-            else:
-                station_power_kw = 44.0
-            station_power_note = (
-                f"station_power_kw={station_power_kw} suy ra từ "
-                f"listed_max_port_kw={listed_max_port_kw} kW theo ngưỡng công suất."
-            )
-        elif supported_type == "MOTORBIKE" or "xe máy" in name.lower():
-            station_power_kw = 22.0
-            supported_type = "MOTORBIKE"
-            station_power_note = (
-                "station_power_kw=22 kW là giá trị suy ra theo loại MOTORBIKE "
-                "do thiếu listed_max_port_kw."
-            )
-        else:
-            station_power_kw = 60.0
-            station_power_note = (
-                "station_power_kw=60 kW là giả định mặc định do thiếu listed_max_port_kw."
-            )
-
-        service_fee = 10000.00 if (listed_max_port_kw and listed_max_port_kw >= 60) else 5000.00
-        raw_qa_notes = st.get("qa_notes")
-        qa_notes = "" if pd.isna(raw_qa_notes) else str(raw_qa_notes).strip()
-        derived_note = (
-            f"derived_fields: cluster_id từ province/address; owner_id=2 là HOST demo; "
-            f"status/verified theo danh sách trạm ACTIVE của catalog demo cũ; "
-            f"open_time/close_time/is_24h là giả định; "
-            f"{station_power_note} service_fee_vnd={service_fee:.0f} suy ra từ listed_max_port_kw."
-        )
-        qa_notes = " ".join(part for part in (qa_notes, derived_note) if part)
-
-        cleaned_stations.append({
-            "station_id": station_id,
-            "cluster_id": cluster_id,
-            "owner_id": 2,  # HOST demo
-            "name": name,
-            "address": address,
-            "province": province,
-            "area_label": st.get("area_label", ""),
-            "supported_vehicle_type": supported_type,
-            "status": status,
-            "ocpp_id": st.get("ocpp_id") or f"OCPP_VN_ST_{station_id:04d}",
-            "phone": st.get("phone") or "0905000115",
-            "osm_id": st.get("osm_id") or "",
+            station_power_kw = round(sum(p["max_power_kw"] for p in station_ports), 3)
+            power_label = "ASSUMED"
+            power_note = ("station_power_kw = tổng kW các cổng (trạm không có trần riêng, trần cụm vẫn giới hạn); "
+                          "không suy từ kW một cổng.")
+        listed_max = _number(st.get("kw_cong_lon_nhat_cu"))
+        owner_email = (override or {}).get("owner_email") or DEFAULT_OWNER
+        field_sources = {
+            "status": reliability, "coordinates": "NIEM_YET" if has_coords else "KHONG_RO",
+            "open_hours": hours_label, "ports": ports_label or "KHONG_RO", "station_power_kw": power_label,
+            "service_fee_vnd": "ASSUMED", "owner": "SIMULATED",
+            "verified": reliability if verified and not demo_approved else ("SIMULATED" if verified else reliability),
+        }
+        notes = [power_note,
+                 "Cổng: " + {"SURVEY": "theo so_xe_sac_cung_luc khảo sát.",
+                             "SIMULATED": "cấu hình DEMO_SEED (SIMULATED) vì chưa có số xe sạc cùng lúc.",
+                             None: "chưa có dữ liệu cổng."}[ports_label],
+                 "Giờ mở cửa: " + ("giả định 24h (nguồn không rõ)." if hours_label == "ASSUMED"
+                                   else f"theo nguồn ({hours_label})."),
+                 f"Chủ trạm: HOST demo {owner_email}.", "service_fee_vnd suy ra từ kw_cong_lon_nhat_cu (giả định)."]
+        if demo_approved:
+            notes.append("verified=TRUE nghĩa là ADMIN duyệt cho demo; nguồn khảo sát là " + reliability + ".")
+        stations.append({
+            "station_id": sid,
+            "cluster_id": assign_cluster(st["province"], st["dia_chi"]),
+            "owner_email": owner_email,
+            "name": st["ten"][:100],
+            "address": st["dia_chi"],
+            "province": st["province"],
+            "area_label": st.get("area_label") or "",
+            "supported_vehicle_type": _vehicle_type(groups, ""),
+            "status": "ACTIVE" if active else "PENDING",
+            "ocpp_id": f"OCPP_VN_ST_{sid:04d}",
+            "phone": "0905000115",
+            "osm_id": "",
             "source_type": st.get("source_type") or "SURVEY",
-            "source_ref": st.get("source_ref") or "dataofanh_2026-11-18",
-            "lat": lat,
-            "lng": lng,
-            "open_time": "00:00",
-            "close_time": "23:59",
-            "is_24h": True,
+            "source_ref": st.get("link_chi_tiet") or st.get("source_ref") or "",
+            "lat": float(lat) if has_coords else None,
+            "lng": float(lng) if has_coords else None,
+            "open_time": open_time, "close_time": close_time, "is_24h": is_24h,
             "verified": verified,
             "station_power_kw": station_power_kw,
-            "service_fee_vnd": service_fee,
+            "service_fee_vnd": _service_fee(listed_max),
             "price_override_vnd_kwh": None,
             "max_session_minutes": 360,
             "rating": None,
-            "listed_network": st.get("listed_network") or "VinFast",
-            "listed_port_count": listed_port_count,
-            "listed_max_port_kw": listed_max_port_kw,
-            "qa_notes": qa_notes
+            "listed_network": st.get("listed_network") or "",
+            "listed_port_count": None if _blank(st.get("so_cong_niem_yet_cu")) else int(float(st["so_cong_niem_yet_cu"])),
+            "listed_max_port_kw": listed_max,
+            "data_layer": "SURVEY_RAW",
+            "field_sources": json.dumps(field_sources, ensure_ascii=False, sort_keys=True),
+            "qa_notes": " ".join(notes),
         })
+        ports.extend(station_ports)
 
-        # Tạo cấu hình cổng sạc vật lý (port) cho từng trạm
-        if supported_type == "MOTORBIKE" or "xe máy" in name.lower():
-            num_ports = min(listed_port_count or 6, 10)
-            for p_i in range(1, num_ports + 1):
-                cleaned_ports.append({
-                    "port_id": port_id_counter,
-                    "station_id": station_id,
-                    "port_code": f"P{p_i}",
-                    "connector_type": "AC_HOME",
-                    "control_type": "ON_OFF_SWITCH",
-                    "status": "ACTIVE" if verified else "MAINTENANCE",
-                    "min_power_kw": 1.0,
-                    "max_power_kw": 2.2
-                })
-                port_id_counter += 1
-        elif listed_max_port_kw and listed_max_port_kw >= 60:
-            # Trạm DC công suất cao
-            num_dc = min(listed_port_count or 4, 6)
-            for p_i in range(1, num_dc + 1):
-                cleaned_ports.append({
-                    "port_id": port_id_counter,
-                    "station_id": station_id,
-                    "port_code": f"P{p_i}_DC",
-                    "connector_type": "CCS2",
-                    "control_type": "CONTINUOUS",
-                    "status": "ACTIVE" if verified else "MAINTENANCE",
-                    "min_power_kw": 2.0,
-                    "max_power_kw": listed_max_port_kw
-                })
-                port_id_counter += 1
-            # Thêm 1 cổng AC dự phòng
-            cleaned_ports.append({
-                "port_id": port_id_counter,
-                "station_id": station_id,
-                "port_code": f"P{num_dc+1}_AC",
-                "connector_type": "Type2",
-                "control_type": "CONTINUOUS",
-                "status": "ACTIVE" if verified else "MAINTENANCE",
-                "min_power_kw": 1.4,
-                "max_power_kw": 11.0
-            })
-            port_id_counter += 1
-        else:
-            # Trạm sạc tiêu chuẩn
-            cleaned_ports.append({
-                "port_id": port_id_counter,
-                "station_id": station_id,
-                "port_code": "P1",
-                "connector_type": "CCS2",
-                "control_type": "CONTINUOUS",
-                "status": "ACTIVE" if verified else "MAINTENANCE",
-                "min_power_kw": 1.4,
-                "max_power_kw": 22.0
-            })
-            port_id_counter += 1
-            cleaned_ports.append({
-                "port_id": port_id_counter,
-                "station_id": station_id,
-                "port_code": "P2",
-                "connector_type": "AC_HOME",
-                "control_type": "ON_OFF_SWITCH",
-                "status": "ACTIVE" if verified else "MAINTENANCE",
-                "min_power_kw": 1.0,
-                "max_power_kw": 3.7
-            })
-            port_id_counter += 1
+    for st in demo_stations.to_dict("records"):
+        sid = int(st["station_id"])
+        groups = _demo_port_groups(demo_by_station.get(sid, []))
+        station_ports = _expand_ports(sid, groups, True)
+        is_24h = str(st["is_24h"]).upper() == "TRUE"
+        stations.append({
+            "station_id": sid, "cluster_id": int(st["cluster_id"]), "owner_email": st["owner_email"],
+            "name": st["name"], "address": st["address"], "province": st["province"], "area_label": "DEMO",
+            "supported_vehicle_type": _vehicle_type(groups, ""), "status": "ACTIVE",
+            "ocpp_id": f"OCPP_DEMO_{sid:04d}", "phone": "0905000115", "osm_id": "",
+            "source_type": "SIMULATED", "source_ref": "DEMO_SEED (data/catalog/demo_seed_stations.csv)",
+            "lat": float(st["lat"]), "lng": float(st["lng"]),
+            "open_time": st["open_time"], "close_time": st["close_time"], "is_24h": is_24h,
+            "verified": True, "station_power_kw": float(st["station_power_kw"]),
+            "service_fee_vnd": float(st["service_fee_vnd"]), "price_override_vnd_kwh": None,
+            "max_session_minutes": int(st["max_session_minutes"]), "rating": None,
+            "listed_network": "DEMO", "listed_port_count": len(station_ports), "listed_max_port_kw": None,
+            "data_layer": "DEMO_SEED",
+            "field_sources": json.dumps({key: "SIMULATED" for key in (
+                "coordinates", "open_hours", "owner", "ports", "service_fee_vnd", "station_power_kw", "status",
+                "verified")}, sort_keys=True),
+            "qa_notes": "Trạm demo (SIMULATED). " + st["ly_do_gia_dinh"],
+        })
+        ports.extend(station_ports)
+    return pd.DataFrame(stations), pd.DataFrame(ports)
 
-    df_stations = pd.DataFrame(cleaned_stations)
+
+def load_catalog_sources():
+    survey_stations = _read_catalog_csv("survey_raw_stations.csv", STATION_NUMERIC)
+    survey_ports = _read_catalog_csv("survey_raw_ports.csv", PORT_NUMERIC)
+    demo_stations = _read_catalog_csv(
+        "demo_seed_stations.csv", ("station_power_kw", "lat", "lng", "service_fee_vnd", "max_session_minutes"))
+    demo_overrides = _read_catalog_csv("demo_seed_station_overrides.csv")
+    demo_ports = _read_catalog_csv("demo_seed_ports.csv", DEMO_PORT_NUMERIC)
+    for frame, name in ((demo_stations, "demo_seed_stations"), (demo_ports, "demo_seed_ports"),
+                        (demo_overrides, "demo_seed_station_overrides")):
+        if "source_type" in frame and (frame["source_type"] != "SIMULATED").any():
+            raise CatalogDataError(f"{name}: mọi dòng DEMO_SEED phải có source_type=SIMULATED.")
+    return survey_stations, survey_ports, demo_stations, demo_overrides, demo_ports
+
+
+def clean_and_extract_catalogs():
+    _configure_console_encoding()
+    os.makedirs(DATA_DIR, exist_ok=True)
+    df_models = clean_vehicle_models()
+    df_models.to_csv(os.path.join(DATA_DIR, "vehicle_model_cleaned.csv"), index=False, encoding="utf-8")
+    print(f"Đã xuất {len(df_models)} mẫu xe -> data/vehicle_model_cleaned.csv")
+
+    df_stations, df_ports = build_station_catalog(*load_catalog_sources())
     df_stations.to_csv(os.path.join(DATA_DIR, "charging_station_cleaned.csv"), index=False, encoding="utf-8")
-    print(f"✅ Đã làm sạch & xuất 107 trạm sạc thực tế -> {os.path.join(DATA_DIR, 'charging_station_cleaned.csv')}")
-    missing_coordinates = df_stations[
-        df_stations[["lat", "lng"]].isna().any(axis=1)
-    ][["station_id", "name", "province", "address", "lat", "lng"]].copy()
-    missing_coordinates["missing_fields"] = missing_coordinates.apply(
-        lambda row: ",".join(
-            field for field in ("lat", "lng") if pd.isna(row[field])
-        ),
-        axis=1,
-    )
-    missing_coordinates = missing_coordinates[
-        ["station_id", "name", "province", "address", "missing_fields"]
-    ]
-    missing_coordinates_path = os.path.join(DATA_DIR, "stations_missing_coordinates.csv")
-    missing_coordinates.to_csv(missing_coordinates_path, index=False, encoding="utf-8")
-    print(
-        f"ℹ️ {len(missing_coordinates)} trạm thiếu tọa độ; danh sách: "
-        f"{missing_coordinates_path}"
-    )
-
-    df_ports = pd.DataFrame(cleaned_ports)
+    active = df_stations[df_stations["status"] == "ACTIVE"]
+    print(f"Đã xuất {len(df_stations)} trạm ({len(active)} ACTIVE) -> data/charging_station_cleaned.csv")
+    missing = df_stations[df_stations[["lat", "lng"]].isna().any(axis=1)][
+        ["station_id", "name", "province", "address"]].copy()
+    missing["missing_fields"] = "lat,lng"
+    missing.to_csv(os.path.join(DATA_DIR, "stations_missing_coordinates.csv"), index=False, encoding="utf-8")
     df_ports.to_csv(os.path.join(DATA_DIR, "port_cleaned.csv"), index=False, encoding="utf-8")
-    print(f"✅ Đã sinh & xuất {len(cleaned_ports)} cổng sạc chuẩn hóa -> {os.path.join(DATA_DIR, 'port_cleaned.csv')}")
-
+    print(f"Đã xuất {len(df_ports)} cổng ({(df_ports['status'] == 'ACTIVE').sum()} ACTIVE) -> data/port_cleaned.csv")
     return df_models, df_stations, df_ports, export_tariffs()
 
 
 def export_tariffs():
-    """Xuất biểu giá hạ áp EVN (chưa VAT) cho bốn cụm demo."""
+    """Xuất biểu giá hạ áp EVN (chưa VAT) cho bốn cụm."""
     _configure_console_encoding()
+    if len(TARIFF_SOURCE_REF) > 100:
+        raise CatalogDataError("TARIFF_SOURCE_REF dài hơn 100 ký tự (giới hạn cột tariff_window.source_ref).")
     tariffs = []
     for cluster_id in (1, 2, 3, 4):
         for day_type, band, start, end, price in DEMO_TARIFF_WINDOWS:
@@ -400,38 +527,40 @@ def seed_tariffs(cursor, tariffs):
         template="(%s, %s, %s, %s::time, %s::time, %s, %s, %s::date)")
 
 
+def _seed_users(cur):
+    # HOST demo dùng chung danh sách với scripts/demo_seed.py để trạm khảo sát phân được chủ.
+    users = list(BASE_USERS) + [("HOST", name, email, phone, 95.00) for email, name, phone in DEMO_HOSTS]
+    ids = {}
+    for role, name, email, phone, score in users:
+        cur.execute("""
+            INSERT INTO app_user (role, full_name, email, phone, reliability_score, status)
+            SELECT %s, %s, %s, %s, %s, 'ACTIVE'
+            WHERE NOT EXISTS (SELECT 1 FROM app_user WHERE lower(email) = %s)
+            ON CONFLICT (email) DO NOTHING
+        """, (role, name, email, phone, score, email))
+        cur.execute("SELECT user_id, role FROM app_user WHERE lower(email) = %s", (email,))
+        user_id, existing_role = cur.fetchone()
+        if existing_role == role:
+            ids[email] = user_id
+        else:
+            print(f"Giữ vai trò hiện tại của {email}; bỏ qua liên kết demo cho vai trò {role}.")
+    return ids
+
+
 def seed_postgres_database(df_models, df_stations, df_ports, df_tariff):
     _configure_console_encoding()
-    print("🔌 Kiểm tra kết nối PostgreSQL...")
+    print("Kiểm tra kết nối PostgreSQL...")
     conn = None
     cur = None
     try:
         conn = psycopg2.connect(**DB_CONFIG)
         cur = conn.cursor()
-        print(" Connected to PostgreSQL! Đang nạp dữ liệu catalog...")
+        print("Đã kết nối PostgreSQL, đang nạp catalog...")
 
-        # 1. Nạp app_user mẫu
-        users = [
-            ('ADMIN', 'Quản trị Hệ thống ShareGrid', 'admin@sharegrid.vn', '0901000001', 100.00),
-            ('HOST', 'Nguyễn Văn Chủ Trạm (Đà Nẵng)', 'host1@sharegrid.vn', '0901000002', 98.50),
-            ('USER', 'Trần Thị Khách Hàng', 'user1@sharegrid.vn', '0901000003', 95.00),
-        ]
-        demo_ids = {}
-        for role, name, email, phone, score in users:
-            cur.execute("""
-                INSERT INTO app_user (role, full_name, email, phone, reliability_score, status)
-                SELECT %s, %s, %s, %s, %s, 'ACTIVE'
-                WHERE NOT EXISTS (SELECT 1 FROM app_user WHERE lower(email) = %s)
-                ON CONFLICT (email) DO NOTHING
-            """, (role, name, email, phone, score, email))
-            cur.execute("SELECT user_id, role FROM app_user WHERE lower(email) = %s", (email,))
-            user_id, existing_role = cur.fetchone()
-            if existing_role == role:
-                demo_ids[role] = user_id
-            else:
-                print(f"Giữ vai trò hiện tại của {email}; bỏ qua liên kết demo cho vai trò {role}.")
+        # 1. Tài khoản demo (ADMIN, HOST demo từ DEMO_SEED, USER).
+        user_ids = _seed_users(cur)
 
-        # 2. Nạp grid_cluster từ data/grid_cluster.csv
+        # 2. grid_cluster từ data/grid_cluster.csv (trần cụm là cấu hình dự án).
         gc_path = os.path.join(DATA_DIR, "grid_cluster.csv")
         if os.path.exists(gc_path):
             df_gc = pd.read_csv(gc_path)
@@ -439,11 +568,13 @@ def seed_postgres_database(df_models, df_stations, df_ports, df_tariff):
                 cur.execute("""
                     INSERT INTO grid_cluster (cluster_id, name, province, timezone, status, h3_index, centroid_lat, centroid_lng, grid_limit_kw)
                     VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    ON CONFLICT (cluster_id) DO UPDATE SET grid_limit_kw = EXCLUDED.grid_limit_kw;
+                    ON CONFLICT (cluster_id) DO UPDATE SET
+                        grid_limit_kw = EXCLUDED.grid_limit_kw,
+                        status = EXCLUDED.status;
                 """, (int(r["cluster_id"]), r["name"], r["province"], r["timezone"], r["status"],
                       r["h3_index"], float(r["centroid_lat"]), float(r["centroid_lng"]), float(r["grid_limit_kw"])))
 
-        # 3. Nạp vehicle_model (19 dòng xe thực tế)
+        # 3. vehicle_model
         for _, m in df_models.iterrows():
             cur.execute("""
                 INSERT INTO vehicle_model (
@@ -461,15 +592,15 @@ def seed_postgres_database(df_models, df_stations, df_ports, df_tariff):
                   m["standard_charger_kw"] if pd.notnull(m["standard_charger_kw"]) else None,
                   m["data_note"]))
 
-        # 3b. Nạp xe demo sau vehicle_model để thỏa khóa ngoại model_id.
-        if "USER" in demo_ids:
+        # 3b. Xe demo sau vehicle_model để thỏa khóa ngoại model_id.
+        if "user1@sharegrid.vn" in user_ids:
             cur.execute("""
                 INSERT INTO vehicle (vehicle_id, user_id, model_id, plate_number, nickname, default_soc_target, is_default)
                 VALUES (101, %s, 2, '43A-123.45', 'VF 5 Đi Làm', 80.00, TRUE)
                 ON CONFLICT (vehicle_id) DO NOTHING;
-            """, (demo_ids["USER"],))
+            """, (user_ids["user1@sharegrid.vn"],))
 
-        # 4. Nạp charging_station (107 trạm thực tế)
+        # 4. charging_station (SURVEY_RAW + DEMO_SEED)
         for _, s in df_stations.iterrows():
             has_coords = (
                 pd.notnull(s["lat"])
@@ -478,32 +609,44 @@ def seed_postgres_database(df_models, df_stations, df_ports, df_tariff):
                 and math.isfinite(float(s["lng"]))
             )
             loc_sql = "ST_SetSRID(ST_MakePoint(%s, %s), 4326)" if has_coords else "NULL"
-
+            # Giờ, chủ trạm, loại xe và trạng thái lấy theo catalog mới cả khi nạp lại DB cũ.
             sql = f"""
                 INSERT INTO charging_station (
                     station_id, cluster_id, owner_id, name, address, province, area_label,
                     supported_vehicle_type, status, ocpp_id, phone, osm_id, source_type, source_ref,
                     lat, lng, location, open_time, close_time, is_24h, verified,
-                    station_power_kw, service_fee_vnd, rating, listed_network, listed_port_count, listed_max_port_kw, qa_notes
+                    station_power_kw, service_fee_vnd, max_session_minutes, rating, listed_network,
+                    listed_port_count, listed_max_port_kw, qa_notes
                 ) VALUES (
                     %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, %s, %s, %s, %s, %s,
                     %s, %s, {loc_sql}, %s, %s, %s, %s,
-                    %s, %s, %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s, %s, %s, %s
                 )
                 ON CONFLICT (station_id) DO UPDATE SET
+                    cluster_id = EXCLUDED.cluster_id,
+                    owner_id = EXCLUDED.owner_id,
+                    supported_vehicle_type = EXCLUDED.supported_vehicle_type,
                     status = EXCLUDED.status,
                     verified = EXCLUDED.verified,
                     lat = EXCLUDED.lat,
                     lng = EXCLUDED.lng,
                     location = EXCLUDED.location,
+                    open_time = EXCLUDED.open_time,
+                    close_time = EXCLUDED.close_time,
+                    is_24h = EXCLUDED.is_24h,
                     station_power_kw = EXCLUDED.station_power_kw,
+                    service_fee_vnd = EXCLUDED.service_fee_vnd,
+                    max_session_minutes = EXCLUDED.max_session_minutes,
+                    listed_port_count = EXCLUDED.listed_port_count,
                     rating = EXCLUDED.rating,
                     qa_notes = EXCLUDED.qa_notes;
             """
             params = [
-                int(s["station_id"]), int(s["cluster_id"]), (demo_ids.get("HOST") if int(s["owner_id"]) == 2 else int(s["owner_id"])), s["name"], s["address"], s["province"], s["area_label"],
-                s["supported_vehicle_type"], s["status"], s["ocpp_id"], s["phone"], s["osm_id"], s["source_type"], s["source_ref"],
+                int(s["station_id"]), int(s["cluster_id"]), user_ids.get(s["owner_email"]),
+                s["name"], s["address"], s["province"], s["area_label"],
+                s["supported_vehicle_type"], s["status"], s["ocpp_id"], s["phone"], s["osm_id"],
+                s["source_type"], s["source_ref"],
                 float(s["lat"]) if has_coords else None,
                 float(s["lng"]) if has_coords else None,
             ]
@@ -511,7 +654,7 @@ def seed_postgres_database(df_models, df_stations, df_ports, df_tariff):
                 params.extend([float(s["lng"]), float(s["lat"])])
             params.extend([
                 s["open_time"], s["close_time"], bool(s["is_24h"]), bool(s["verified"]),
-                float(s["station_power_kw"]), float(s["service_fee_vnd"]),
+                float(s["station_power_kw"]), float(s["service_fee_vnd"]), int(s["max_session_minutes"]),
                 float(s["rating"]) if pd.notnull(s["rating"]) else None,
                 s["listed_network"],
                 int(s["listed_port_count"]) if pd.notnull(s["listed_port_count"]) else None,
@@ -520,19 +663,31 @@ def seed_postgres_database(df_models, df_stations, df_ports, df_tariff):
             ])
             cur.execute(sql, tuple(params))
 
-        # 5. Nạp port
+        # 5. port: một cổng = một chỗ sạc một xe. Cổng cũ không còn trong catalog chuyển OFFLINE.
         for _, p in df_ports.iterrows():
             cur.execute("""
                 INSERT INTO port (port_id, station_id, port_code, connector_type, control_type, status, min_power_kw, max_power_kw)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (port_id) DO UPDATE SET max_power_kw = EXCLUDED.max_power_kw;
+                ON CONFLICT ON CONSTRAINT uk_station_port_code DO UPDATE SET
+                    connector_type = EXCLUDED.connector_type,
+                    control_type = EXCLUDED.control_type,
+                    status = EXCLUDED.status,
+                    min_power_kw = EXCLUDED.min_power_kw,
+                    max_power_kw = EXCLUDED.max_power_kw;
             """, (int(p["port_id"]), int(p["station_id"]), p["port_code"], p["connector_type"],
                   p["control_type"], p["status"], float(p["min_power_kw"]), float(p["max_power_kw"])))
+        codes = {int(sid): list(group["port_code"]) for sid, group in df_ports.groupby("station_id")} \
+            if not df_ports.empty else {}
+        for sid in (int(v) for v in df_stations.get("station_id", [])):
+            cur.execute(
+                "UPDATE port SET status = 'OFFLINE' WHERE station_id = %s AND NOT (port_code = ANY(%s))",
+                (sid, codes.get(sid, [])),
+            )
 
         seed_tariffs(cur, df_tariff)
         sync_id_sequences(cur, SEEDED_ID_KEYS)
         # DEMO_SEED (SIMULATED) sau khi đẩy sequence: dòng demo lấy ID mới, không đụng ID khảo sát.
-        seed_demo_catalog(cur, demo_ids.get("USER"))
+        seed_demo_catalog(cur, user_ids.get("user1@sharegrid.vn"))
 
         conn.commit()
     except Exception as e:
@@ -552,15 +707,23 @@ def seed_postgres_database(df_models, df_stations, df_ports, df_tariff):
         if conn is not None:
             conn.close()
 
-    print("🎉 Nạp dữ liệu vào PostgreSQL thành công 100%!")
+    print("Nạp dữ liệu vào PostgreSQL thành công.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tariffs-only", action="store_true", help="Chỉ xuất và nạp tariff_window.")
-    if parser.parse_args().tariffs_only:
+    parser.add_argument("--csv-only", action="store_true", help="Chỉ xuất CSV vào data/, không nạp PostgreSQL.")
+    args = parser.parse_args()
+    if args.tariffs_only:
         tariffs = export_tariffs()
         with closing(psycopg2.connect(**DB_CONFIG)) as conn, conn, conn.cursor() as cursor:
             seed_tariffs(cursor, tariffs)
     else:
-        seed_postgres_database(*clean_and_extract_catalogs())
+        try:
+            catalogs = clean_and_extract_catalogs()
+        except CatalogDataError as error:
+            print(f"Lỗi dữ liệu catalog: {error}", file=sys.stderr)
+            sys.exit(2)
+        if not args.csv_only:
+            seed_postgres_database(*catalogs)
