@@ -400,8 +400,11 @@ def test_station_detail_lists_ports_without_internal_columns_and_hides_unverifie
     ]
     assert set(data["ports"][0]) == {
         "port_id", "port_code", "connector_type", "control_type", "status",
-        "min_power_kw", "max_power_kw", "expected_back_at",
+        "min_power_kw", "max_power_kw", "expected_back_at", "source_type",
     }
+    # Nhãn nguồn (migration 340) là thông tin công khai để app phân biệt số liệu giả định.
+    assert data["ports"][0]["source_type"] == "SURVEY"
+    assert data["field_sources"] == {}
     assert hidden.status_code == 404
     assert hidden.json()["detail"]["code"] == "STATION_NOT_FOUND"
 

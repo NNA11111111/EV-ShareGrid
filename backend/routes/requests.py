@@ -164,7 +164,7 @@ _PUBLIC_STATION_COLUMNS = """
     s.supported_vehicle_type, s.status, s.verified, s.lat, s.lng,
     s.open_time, s.close_time, s.is_24h, s.station_power_kw, s.service_fee_vnd,
     s.price_override_vnd_kwh, s.max_session_minutes, s.rating, s.listed_network,
-    s.listed_port_count, s.source_type
+    s.listed_port_count, s.source_type, s.field_sources
 """
 
 # Cổng theo trạm tại slot hiện tại: tổng, ACTIVE, ACTIVE và chưa có slot lịch active nào ở
@@ -322,7 +322,7 @@ def get_station_detail(station_id: int):
             cursor.execute(
                 """
                 SELECT port_id, port_code, connector_type, control_type, status,
-                       min_power_kw, max_power_kw, expected_back_at
+                       min_power_kw, max_power_kw, expected_back_at, source_type
                 FROM port WHERE station_id = %s ORDER BY port_code, port_id
                 """,
                 (station_id,),

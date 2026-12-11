@@ -89,6 +89,8 @@ BASE_USERS = (
     ('USER', 'Trần Thị Khách Hàng', 'user1@sharegrid.vn', '0901000003', 95.00),
 )
 DEFAULT_OWNER = "host1@sharegrid.vn"
+SIMULATED_FIELDS = ("coordinates", "open_hours", "owner", "ports", "service_fee_vnd", "station_power_kw",
+                    "status", "verified")
 PORT_ID_BASE = 100000  # Tránh trùng port_id 1001–1418 của catalog cũ khi nạp lại DB cũ.
 VEHICLE_NUMERIC = ("battery_kwh", "max_kw", "max_ac_kw", "max_dc_kw", "standard_charger_kw")
 STATION_NUMERIC = ("so_o_to_sac_cung_luc_toi_da", "cong_suat_toan_tram_kw", "gia_sac_vnd_kwh",
@@ -434,9 +436,7 @@ def build_station_catalog(survey_stations, survey_ports, demo_stations, demo_ove
             "max_session_minutes": int(st["max_session_minutes"]), "rating": None,
             "listed_network": "DEMO", "listed_port_count": len(station_ports), "listed_max_port_kw": None,
             "data_layer": "DEMO_SEED",
-            "field_sources": json.dumps({key: "SIMULATED" for key in (
-                "coordinates", "open_hours", "owner", "ports", "service_fee_vnd", "station_power_kw", "status",
-                "verified")}, sort_keys=True),
+            "field_sources": json.dumps({key: "SIMULATED" for key in SIMULATED_FIELDS}, sort_keys=True),
             "qa_notes": "Trạm demo (SIMULATED). " + st["ly_do_gia_dinh"],
         })
         ports.extend(station_ports)
@@ -525,6 +525,30 @@ def seed_tariffs(cursor, tariffs):
         )
     """, tariffs.loc[:, list(fields)].itertuples(index=False, name=None),
         template="(%s, %s, %s, %s::time, %s::time, %s, %s, %s::date)")
+
+
+def _seed_field_sources(cur, df_stations, df_ports):
+    """Ghi nhãn nguồn của catalog CSV và gắn nhãn Mô phỏng cho trạm DEMO_SEED chỉ có trong DB."""
+    execute_values(cur, """
+        UPDATE charging_station AS s SET field_sources = v.sources::jsonb
+        FROM (VALUES %s) AS v(station_id, sources) WHERE s.station_id = v.station_id
+    """, [(int(s["station_id"]), s["field_sources"]) for _, s in df_stations.iterrows()])
+    if not df_ports.empty:
+        execute_values(cur, """
+            UPDATE port AS p SET source_type = v.source_type
+            FROM (VALUES %s) AS v(station_id, port_code, source_type)
+            WHERE p.station_id = v.station_id AND p.port_code = v.port_code
+        """, [(int(p["station_id"]), p["port_code"], p["source_type"]) for _, p in df_ports.iterrows()])
+    # Trạm demo của scripts/demo_seed.py (SIMULATED, ID do sequence cấp).
+    cur.execute("""
+        UPDATE port AS p SET source_type = 'SIMULATED'
+        FROM charging_station AS s
+        WHERE s.station_id = p.station_id AND s.source_type = 'SIMULATED' AND p.source_type <> 'SIMULATED'
+    """)
+    cur.execute("""
+        UPDATE charging_station SET field_sources = %s::jsonb
+        WHERE source_type = 'SIMULATED' AND field_sources = '{}'::jsonb
+    """, (json.dumps({key: "SIMULATED" for key in SIMULATED_FIELDS}, sort_keys=True),))
 
 
 def _seed_users(cur):
@@ -688,6 +712,7 @@ def seed_postgres_database(df_models, df_stations, df_ports, df_tariff):
         sync_id_sequences(cur, SEEDED_ID_KEYS)
         # DEMO_SEED (SIMULATED) sau khi đẩy sequence: dòng demo lấy ID mới, không đụng ID khảo sát.
         seed_demo_catalog(cur, user_ids.get("user1@sharegrid.vn"))
+        _seed_field_sources(cur, df_stations, df_ports)
 
         conn.commit()
     except Exception as e:

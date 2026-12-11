@@ -61,6 +61,9 @@ CREATE TABLE grid_cluster (
     centroid_lng NUMERIC(9,6),
     boundary GEOMETRY(MultiPolygon, 4326),
     grid_limit_kw NUMERIC(12,3) NOT NULL,
+    -- Trần cụm là cấu hình dự án (migration 340), không phải tải lưới đo được.
+    grid_limit_source VARCHAR(20) NOT NULL DEFAULT 'CONFIG'
+        CONSTRAINT grid_cluster_grid_limit_source_check CHECK (grid_limit_source IN ('CONFIG', 'REAL')),
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
     -- Tăng ở mọi event đổi input của cụm (backend.jobs.enqueue_optimization); xem migration 331.
     input_seq BIGINT NOT NULL DEFAULT 0
@@ -101,6 +104,16 @@ CREATE TABLE charging_station (
     listed_port_count INTEGER,
     listed_max_port_kw NUMERIC(10,3),
     qa_notes TEXT,
+    -- Nhãn nguồn từng trường (migration 340): TAI_CHO/NHA_VAN_HANH, NIEM_YET, ASSUMED, SIMULATED, CONFIG, KHONG_RO.
+    field_sources JSONB NOT NULL DEFAULT '{}'::jsonb
+        CONSTRAINT charging_station_field_sources_check CHECK (
+            jsonb_typeof(field_sources) = 'object'
+            AND NOT jsonb_path_exists(
+                field_sources,
+                '$.* ? (@ != "TAI_CHO" && @ != "NHA_VAN_HANH" && @ != "NIEM_YET" && @ != "ASSUMED"
+                        && @ != "SIMULATED" && @ != "CONFIG" && @ != "KHONG_RO")'
+            )
+        ),
     -- Thời điểm HOST dự kiến cả trạm hoạt động lại (chỉ khi MAINTENANCE/OFFLINE).
     expected_back_at TIMESTAMPTZ,
     CONSTRAINT ck_station_expected_back_at_inactive
@@ -119,6 +132,9 @@ CREATE TABLE port (
     status VARCHAR(20) DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE', 'MAINTENANCE', 'OFFLINE')),
     min_power_kw NUMERIC(10,3) DEFAULT 0.000,
     max_power_kw NUMERIC(10,3) NOT NULL,
+    -- Nguồn cấu hình cổng (migration 340).
+    source_type VARCHAR(20) NOT NULL DEFAULT 'SURVEY'
+        CONSTRAINT port_source_type_check CHECK (source_type IN ('REAL', 'SURVEY', 'SIMULATED')),
     -- Thời điểm HOST dự kiến cổng hoạt động lại (chỉ khi MAINTENANCE/OFFLINE).
     expected_back_at TIMESTAMPTZ,
     CONSTRAINT uk_station_port_code UNIQUE (station_id, port_code),

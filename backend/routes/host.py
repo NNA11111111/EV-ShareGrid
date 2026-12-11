@@ -114,7 +114,7 @@ def get_host_stations(user: AuthUser = Depends(require_roles("HOST"))):
                        s.supported_vehicle_type, s.is_24h,
                        to_char(s.open_time, 'HH24:MI') AS open_time,
                        to_char(s.close_time, 'HH24:MI') AS close_time,
-                       s.service_fee_vnd, s.max_session_minutes,
+                       s.service_fee_vnd, s.max_session_minutes, s.field_sources,
                        to_char(
                            s.expected_back_at AT TIME ZONE 'Asia/Ho_Chi_Minh',
                            'YYYY-MM-DD"T"HH24:MI:SS"+07:00"'
@@ -126,6 +126,7 @@ def get_host_stations(user: AuthUser = Depends(require_roles("HOST"))):
                         'port_id', port_id, 'port_code', port_code, 'connector_type', connector_type,
                         'control_type', control_type, 'status', status,
                         'min_power_kw', min_power_kw, 'max_power_kw', max_power_kw,
+                        'source_type', source_type,
                         'expected_back_at', to_char(
                             expected_back_at AT TIME ZONE 'Asia/Ho_Chi_Minh',
                             'YYYY-MM-DD"T"HH24:MI:SS"+07:00"'
@@ -171,12 +172,15 @@ def create_host_station(
                         cluster_id, owner_id, name, address, province, area_label,
                         supported_vehicle_type, status, lat, lng, location,
                         open_time, close_time, is_24h, verified,
-                        station_power_kw, service_fee_vnd
+                        station_power_kw, service_fee_vnd, field_sources
                     ) VALUES (
                         %s, %s, %s, %s, %s, %s, %s, 'PENDING', %s, %s,
                         CASE WHEN %s IS NULL THEN NULL
                              ELSE ST_SetSRID(ST_MakePoint(%s, %s), 4326) END,
-                        %s, %s, %s, FALSE, %s, %s
+                        %s, %s, %s, FALSE, %s, %s,
+                        -- Chủ trạm tự khai các trường trong form: nhãn NHA_VAN_HANH.
+                        '{"coordinates": "NHA_VAN_HANH", "open_hours": "NHA_VAN_HANH",
+                          "station_power_kw": "NHA_VAN_HANH", "service_fee_vnd": "NHA_VAN_HANH"}'::jsonb
                     )
                     RETURNING station_id, status, verified
                     """,
@@ -271,8 +275,9 @@ def add_host_port(
                     raise api_error(404, "STATION_NOT_FOUND", "Không tìm thấy trạm sạc.")
                 cursor.execute(
                     """
-                    INSERT INTO port (station_id, port_code, connector_type, control_type, status, min_power_kw, max_power_kw)
-                    VALUES (%s, %s, %s, %s, 'ACTIVE', %s, %s)
+                    INSERT INTO port (station_id, port_code, connector_type, control_type, status,
+                                      min_power_kw, max_power_kw, source_type)
+                    VALUES (%s, %s, %s, %s, 'ACTIVE', %s, %s, 'REAL')
                     RETURNING port_id, status
                     """,
                     (

@@ -5,6 +5,7 @@ import '../../data/api.dart';
 import '../../theme.dart';
 import '../../widgets/common.dart';
 import '../../widgets/portal_data.dart';
+import '../../widgets/source_badge.dart';
 import '../../widgets/web_shell.dart';
 import 'admin_common.dart';
 
@@ -123,8 +124,10 @@ class _AdminClustersScreenState extends PortalRowsState<AdminClustersScreen> {
                   child: ListTile(
                     contentPadding: EdgeInsets.zero,
                     title: BoldText('#${row['cluster_id']} · ${row['name']}'),
-                    subtitle: MutedText(
+                    subtitle: SourcedValue(
                       '${row['status']} · Giới hạn lưới ${row['grid_limit_kw']} kW',
+                      // Trần cụm là cấu hình dự án, không phải số đo của EVN.
+                      row['grid_limit_source'] ?? 'CONFIG',
                     ),
                     trailing: row['status'] == 'ACTIVE'
                         ? TextButton(

@@ -142,7 +142,7 @@ def _admin_rows(sql, params=()):
 def get_clusters(_admin: AuthUser = Depends(require_roles("ADMIN"))):
     rows = _admin_rows("""
         SELECT c.cluster_id, c.name, c.province, c.timezone, c.status, c.grid_limit_kw,
-               COALESCE(t.tariffs, '[]') AS tariffs
+               c.grid_limit_source, COALESCE(t.tariffs, '[]') AS tariffs
         FROM grid_cluster c
         LEFT JOIN LATERAL (
             SELECT jsonb_agg(jsonb_build_object(
@@ -165,7 +165,9 @@ def get_admin_stations(
 ):
     rows = _admin_rows("""
         SELECT station_id, cluster_id, name, address, province, lat, lng,
-               status, verified, station_power_kw
+               status, verified, station_power_kw, is_24h,
+               to_char(open_time, 'HH24:MI') AS open_time,
+               to_char(close_time, 'HH24:MI') AS close_time, field_sources
         FROM charging_station
         WHERE (%s IS NULL OR status = %s)
         ORDER BY station_id

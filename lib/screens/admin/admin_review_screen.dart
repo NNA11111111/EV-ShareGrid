@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../data/api.dart';
 import '../../widgets/common.dart';
 import '../../widgets/portal_data.dart';
+import '../../widgets/source_badge.dart';
 import '../../widgets/web_shell.dart';
 import '../host/host_stations_screen.dart' show stationStatusLabel;
 
@@ -140,6 +141,7 @@ class _AdminReviewScreenState extends PortalRowsState<AdminReviewScreen> {
                         MutedText(
                           'Tọa độ tham khảo · ${station['lat']}, ${station['lng']}',
                         ),
+                      StationSources(station),
                       Wrap(spacing: 8, children: _actions(station)),
                     ],
                   ),

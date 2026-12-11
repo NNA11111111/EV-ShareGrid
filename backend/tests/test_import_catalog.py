@@ -13,6 +13,14 @@ def _skip_demo_seed(monkeypatch):
     monkeypatch.setattr(import_catalog, "seed_demo_catalog", lambda *_args, **_kwargs: None)
 
 
+@pytest.fixture(autouse=True)
+def _record_execute_values(monkeypatch):
+    """execute_values cần cursor psycopg2 thật; cursor giả chỉ ghi lại câu lệnh và các dòng."""
+    def record(cursor, sql, rows, **_kwargs):
+        cursor.statements.append((" ".join(sql.split()), list(rows)))
+    monkeypatch.setattr(import_catalog, "execute_values", record)
+
+
 class FakeCursor:
     def __init__(self, fail_on=None):
         self.statements = []
@@ -315,3 +323,20 @@ def test_committed_catalog_keeps_bookable_car_and_motorbike_stations_in_clusters
         port_kw = ports.loc[ports["station_id"] == station["station_id"], "max_power_kw"].sum()
         assert station["station_power_kw"] == pytest.approx(port_kw)
     assert (tariffs["source_ref"].str.len() <= 100).all()
+
+
+def test_seed_writes_field_sources_and_labels_db_only_demo_stations(monkeypatch, tmp_path):
+    monkeypatch.setattr(import_catalog, "DATA_DIR", str(tmp_path))
+    models, stations, ports, _ = import_catalog.clean_and_extract_catalogs()
+    stations, ports = stations[stations["station_id"] == 2], ports[ports["station_id"] == 2]
+    cursor = FakeCursor()
+    monkeypatch.setattr(import_catalog.psycopg2, "connect", lambda **_kwargs: FakeConnection(cursor))
+    import_catalog.seed_postgres_database(models, stations, ports, pd.DataFrame())
+
+    station_rows = next(rows for sql, rows in cursor.statements if sql.startswith("UPDATE charging_station AS s"))
+    port_rows = next(rows for sql, rows in cursor.statements if sql.startswith("UPDATE port AS p SET source_type = v"))
+    assert json.loads(station_rows[0][1])["ports"] == "SIMULATED"
+    assert len(port_rows) == 61 and {row[2] for row in port_rows} == {"SIMULATED"}
+    demo_updates = [sql for sql, _ in cursor.statements if "WHERE source_type = 'SIMULATED'" in sql
+                    or "s.source_type = 'SIMULATED'" in sql]
+    assert len(demo_updates) == 2

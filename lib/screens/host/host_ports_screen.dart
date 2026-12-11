@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import '../../data/api.dart';
 import '../../widgets/common.dart';
 import '../../widgets/portal_data.dart';
+import '../../widgets/source_badge.dart';
 import '../../widgets/web_shell.dart';
 import '../admin/admin_common.dart';
 import 'service_status_dialog.dart';
@@ -153,8 +154,9 @@ class _HostPortsScreenState extends PortalRowsState<HostPortsScreen> {
                         '${port['port_code']} · ${port['connector_type']} · '
                         '${portStatusLabel('${port['status']}')}',
                       ),
-                      MutedText(
+                      SourcedValue(
                         '${port['min_power_kw']}–${port['max_power_kw']} kW',
+                        port['source_type'],
                       ),
                       if (expectedBackLabel(port['expected_back_at'])
                           case final eta?)
