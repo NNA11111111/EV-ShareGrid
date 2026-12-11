@@ -27,8 +27,13 @@ def _worker_main(conn: Connection) -> None:
     from .console import configure_console
 
     configure_console()
-    # Nạp sẵn thư viện nặng để lượt giải đầu tiên không trả giá import.
-    from ortools.linear_solver import pywraplp  # noqa: F401
+    # Nạp sẵn thư viện nặng để lượt giải đầu tiên không trả giá import. Chỉ để tăng tốc:
+    # thiếu OR-Tools (vd. image test backend) thì bộ giải cần nó tự báo lỗi qua run_payload,
+    # worker vẫn sống để nhánh hết thời gian/LLF dự phòng chạy đúng.
+    try:
+        from ortools.linear_solver import pywraplp  # noqa: F401
+    except ImportError:
+        LOG.warning("Worker optimize không nạp sẵn được OR-Tools")
     from .service import run_payload
 
     solvers: dict[str, Any] = {}
