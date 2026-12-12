@@ -71,6 +71,9 @@ class ApiClient extends ChangeNotifier {
   int? get lastRequestId => (_lastBooking?['request_id'] as num?)?.toInt();
   Map<String, dynamic>? get lastBooking => _lastBooking;
 
+  /// Header cho request không có body. Request có body JSON phải đi qua
+  /// [_writeJson] (hoặc [postJson]) để có `Content-Type: application/json`;
+  /// thiếu header đó gói `http` gán `text/plain` và FastAPI trả 422 (V2-21).
   Map<String, String> get _headers => {
     'Accept': 'application/json',
     if (_accessToken case final token?) 'Authorization': 'Bearer $token',
@@ -541,21 +544,16 @@ class ApiClient extends ChangeNotifier {
     String? nickname,
     double defaultSocTarget = 80.0,
     bool isDefault = false,
-  }) async {
-    final token = _accessToken;
-    final response = await _client.post(
-      _uri('/api/v1/vehicles'),
-      headers: _headers,
-      body: jsonEncode({
-        'model_id': modelId,
-        'license_plate': licensePlate,
-        if (nickname != null && nickname.isNotEmpty) 'nickname': nickname,
-        'default_soc_target': defaultSocTarget,
-        'is_default': isDefault,
-      }),
-    );
-    return _decodeObject(response, token: token);
-  }
+  }) => postJson(
+    '/api/v1/vehicles',
+    body: {
+      'model_id': modelId,
+      'license_plate': licensePlate,
+      if (nickname != null && nickname.isNotEmpty) 'nickname': nickname,
+      'default_soc_target': defaultSocTarget,
+      'is_default': isDefault,
+    },
+  );
 
   Future<Map<String, dynamic>> updateVehicle(
     int vehicleId, {
@@ -564,20 +562,14 @@ class ApiClient extends ChangeNotifier {
     String? nickname,
     double? defaultSocTarget,
     bool? isDefault,
-  }) async {
-    final token = _accessToken;
+  }) {
     final body = <String, dynamic>{};
     if (modelId != null) body['model_id'] = modelId;
     if (licensePlate != null) body['license_plate'] = licensePlate;
     if (nickname != null) body['nickname'] = nickname;
     if (defaultSocTarget != null) body['default_soc_target'] = defaultSocTarget;
     if (isDefault != null) body['is_default'] = isDefault;
-    final response = await _client.patch(
-      _uri('/api/v1/vehicles/$vehicleId'),
-      headers: _headers,
-      body: jsonEncode(body),
-    );
-    return _decodeObject(response, token: token);
+    return _writeJson('PATCH', '/api/v1/vehicles/$vehicleId', body);
   }
 
   Future<Map<String, dynamic>> deleteVehicle(int vehicleId) async {
@@ -593,16 +585,10 @@ class ApiClient extends ChangeNotifier {
     String? fullName,
     String? phone,
   }) async {
-    final token = _accessToken;
     final body = <String, dynamic>{};
     if (fullName != null) body['full_name'] = fullName;
     if (phone != null) body['phone'] = phone;
-    final response = await _client.patch(
-      _uri('/api/v1/auth/me'),
-      headers: _headers,
-      body: jsonEncode(body),
-    );
-    final user = await _decodeObject(response, token: token);
+    final user = await _writeJson('PATCH', '/api/v1/auth/me', body);
     currentUser = user;
     notifyListeners();
     return user;
@@ -611,18 +597,10 @@ class ApiClient extends ChangeNotifier {
   Future<Map<String, dynamic>> changePassword({
     required String currentPassword,
     required String newPassword,
-  }) async {
-    final token = _accessToken;
-    final response = await _client.post(
-      _uri('/api/v1/auth/change-password'),
-      headers: _headers,
-      body: jsonEncode({
-        'current_password': currentPassword,
-        'new_password': newPassword,
-      }),
-    );
-    return _decodeObject(response, token: token);
-  }
+  }) => postJson(
+    '/api/v1/auth/change-password',
+    body: {'current_password': currentPassword, 'new_password': newPassword},
+  );
 
   Future<List<Map<String, dynamic>>> getTariffs({int? clusterId}) => _getRows(
     clusterId == null
