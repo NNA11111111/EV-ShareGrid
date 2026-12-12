@@ -2,7 +2,10 @@
 
 SURVEY_RAW chỉ chứa dữ liệu khảo sát (không suy đoán): 107 trạm của
 TASK02 (18/11/2026), cột theo sheet `Tram` của file mẫu TASK02, kết quả tra
-Đợt 1 ngày 11/12/2026 và cấu hình cổng niêm yết của file v6 (17/11/2026).
+Đợt 1 ngày 11/12/2026 (`DOT1_LOOKUP`), kết quả tra Đợt 2–3 cùng ngày
+(`data/catalog/tra_cuu_dot2_dot3_2026-12-11.csv`, mỗi dòng một nhóm đầu sạc,
+chép từ trang `link_chi_tiet`) và cấu hình cổng niêm yết của file v6
+(17/11/2026) cho trạm chưa tra lại.
 DEMO_SEED chứa cấu hình giả định cho demo/benchmark, mọi dòng gắn
 `source_type = SIMULATED` kèm `ly_do_gia_dinh`.
 
@@ -77,6 +80,122 @@ DOT1_LOOKUP = {
 }
 V6_CONNECTOR = {"CCS2": "CCS2", "Type 2": "Type2", SOCKET: SOCKET}
 
+# Kết quả tra Đợt 2–3 (76 trạm) ngày 11/12/2026: một dòng mỗi nhóm đầu sạc; trạm không có nhóm nào
+# (trang lỗi, ô trống, không thấy trạm) có một dòng với các cột nhóm để trống.
+DOT23_LOOKUP_CSV = os.path.join(CATALOG_DIR, "tra_cuu_dot2_dot3_2026-12-11.csv")
+DOT23_LOOKUP_DATE = "2026-12-11"
+LOOKUP_STATION_FIELDS = [
+    "trang_nguon", "site", "loai_trang", "doc_duoc", "tim_thay", "ma_tram_nguon", "ten_nguon", "dia_chi_nguon",
+    "gio_nguon", "mo_24h", "lat", "lng", "coord_source", "trang_thai_nguon", "trang_thai_thuc_te",
+    "loai_xe_phuc_vu", "muc_do_tin_cay", "ghi_chu_tram",
+]
+LOOKUP_GROUP_FIELDS = [
+    "loai_dau_nguon", "loai_dau", "dong_dien", "cong_suat_kw", "so_luong", "danh_cho", "nguyen_van", "ghi_chu_cong",
+]
+LOOKUP_ENUMS = {
+    "doc_duoc": {"CO", "KHONG"}, "tim_thay": {"CO", "KHONG"},
+    "loai_trang": {"CHI_TIET", "DANH_SACH", "TIM_KIEM"},
+    "mo_24h": {"", "CO", "KHONG", "KHONG_RO"},
+    "trang_thai_thuc_te": {"", "DANG_HOAT_DONG", "TAM_NGUNG", "DANG_XAY", "KHONG_TIM_THAY"},
+    "loai_xe_phuc_vu": {"", "O_TO", "XE_MAY", "CA_HAI"},
+    "muc_do_tin_cay": {"NIEM_YET", "NHA_VAN_HANH", "TAI_CHO", "KHONG_RO"},
+}
+LOOKUP_GROUP_ENUMS = {
+    "loai_dau": {"CCS2", "Type2", "CHAdeMO", "O_CAM_XE_MAY", "KHAC"},
+    "dong_dien": {"", "DC", "AC"},
+    "danh_cho": {"", "O_TO", "XE_MAY"},
+}
+
+
+class SurveyLookupError(ValueError):
+    """CSV tra cứu sai định dạng; dừng thay vì ghi dữ liệu khảo sát sai."""
+
+
+def _lookup_number(value, column, sid, integer=False):
+    if value == "":
+        return ""
+    try:
+        number = float(value)
+    except ValueError:
+        raise SurveyLookupError(f"Trạm {sid}: {column}={value!r} không phải số.") from None
+    if number < 0 or (integer and not number.is_integer()):
+        raise SurveyLookupError(f"Trạm {sid}: {column}={value!r} không hợp lệ.")
+    return int(number) if integer else number
+
+
+def load_lookup_csv(path):
+    """Đọc CSV tra cứu thành {station_id: {"station": {...}, "groups": [...]}} và kiểm tra định dạng.
+
+    Cột trạm phải giống nhau ở mọi dòng của cùng trạm; trang không đọc được thì không được có số liệu.
+    """
+    frame = pd.read_csv(path, dtype=str, keep_default_na=False, encoding="utf-8")
+    missing = {"station_id", *LOOKUP_STATION_FIELDS, *LOOKUP_GROUP_FIELDS} - set(frame.columns)
+    if missing:
+        raise SurveyLookupError(f"{os.path.basename(path)} thiếu cột: {sorted(missing)}")
+    result = {}
+    for _, line in frame.iterrows():
+        sid = int(line["station_id"])
+        station = {column: line[column].strip() for column in LOOKUP_STATION_FIELDS}
+        for column, allowed in LOOKUP_ENUMS.items():
+            if station[column] not in allowed:
+                raise SurveyLookupError(f"Trạm {sid}: {column}={station[column]!r} ngoài {sorted(allowed)}.")
+        station["lat"] = _lookup_number(station["lat"], "lat", sid)
+        station["lng"] = _lookup_number(station["lng"], "lng", sid)
+        if (station["lat"] == "") != (station["lng"] == "") or (station["lat"] != "" and not station["coord_source"]):
+            raise SurveyLookupError(f"Trạm {sid}: tọa độ phải có đủ lat, lng và coord_source.")
+        entry = result.setdefault(sid, {"station": station, "groups": []})
+        if entry["station"] != station:
+            raise SurveyLookupError(f"Trạm {sid}: các dòng ghi thông tin trạm khác nhau.")
+        group = {column: line[column].strip() for column in LOOKUP_GROUP_FIELDS}
+        if not any(group[c] for c in ("loai_dau", "cong_suat_kw", "so_luong")):
+            continue
+        for column, allowed in LOOKUP_GROUP_ENUMS.items():
+            if group[column] not in allowed:
+                raise SurveyLookupError(f"Trạm {sid}: {column}={group[column]!r} ngoài {sorted(allowed)}.")
+        group["cong_suat_kw"] = _lookup_number(group["cong_suat_kw"], "cong_suat_kw", sid)
+        group["so_luong"] = _lookup_number(group["so_luong"], "so_luong", sid, integer=True)
+        entry["groups"].append(group)
+    for sid, entry in result.items():
+        station = entry["station"]
+        if station["doc_duoc"] == "KHONG" or station["tim_thay"] == "KHONG":
+            data = [station[c] for c in ("mo_24h", "lat", "trang_thai_thuc_te", "loai_xe_phuc_vu", "ma_tram_nguon")]
+            if any(value != "" for value in data) or entry["groups"] or station["muc_do_tin_cay"] != "KHONG_RO":
+                raise SurveyLookupError(f"Trạm {sid}: trang không đọc được/không thấy trạm nhưng vẫn có số liệu.")
+    return result
+
+
+def _apply_lookup(row, ports, sid, name, entry, lookup_date):
+    """Ghi kết quả tra một trạm (CSV tra cứu) vào dòng Tram và các dòng Cong_sac."""
+    station = entry["station"]
+    url = station["trang_nguon"]
+    source = f"{station['site']}: {url}"
+    notes = [station["ghi_chu_tram"]]
+    if station["ten_nguon"]:
+        notes.append(f"Tên trên trang: '{station['ten_nguon']}'.")
+    if station["dia_chi_nguon"]:
+        notes.append(f"Địa chỉ trên trang: '{station['dia_chi_nguon']}'.")
+    row.update({
+        "trang_thai_thuc_te": station["trang_thai_thuc_te"], "loai_xe_phuc_vu": station["loai_xe_phuc_vu"],
+        "mo_24h": station["mo_24h"], "nguon": source, "ngay_kiem_tra": lookup_date,
+        "muc_do_tin_cay": station["muc_do_tin_cay"], "bang_chung": url, "ma_tram_nguon": station["ma_tram_nguon"],
+        "ghi_chu": " ".join(note for note in notes if note),
+    })
+    if station["lat"] != "":
+        row.update({"lat_xac_nhan": station["lat"], "lng_xac_nhan": station["lng"],
+                    "coord_source": station["coord_source"]})
+    for group in entry["groups"]:
+        note = group["ghi_chu_cong"]
+        if group["nguyen_van"]:
+            note = f"{note} Nguyên văn trên trang: '{group['nguyen_van']}'.".strip()
+        ports.append({
+            "station_id": sid, "ten_tram": name, "loai_dau": group["loai_dau"],
+            "loai_dau_nguon": group["loai_dau_nguon"] or "không ghi",
+            "dong_dien": group["dong_dien"], "cong_suat_kw": group["cong_suat_kw"],
+            "so_luong": group["so_luong"], "so_xe_sac_cung_luc": "", "danh_cho": group["danh_cho"],
+            "nguon": source, "ngay_kiem_tra": lookup_date, "muc_do_tin_cay": station["muc_do_tin_cay"],
+            "bang_chung": url, "ghi_chu": note, "generated_from_count": False,
+        })
+
 
 def _blank(value):
     return "" if value is None or (isinstance(value, float) and pd.isna(value)) else value
@@ -89,6 +208,10 @@ def build_survey_raw():
     v6_ports = read_xlsx_sheet(V6, "PortConfigurations")
     ensure_no_date_cells(task02, ["lat", "lng", "listed_port_count", "listed_max_port_kw"], "TASK02")
     ensure_no_date_cells(v6_ports, ["rated_kw_per_port", "ports_listed"], "v6 PortConfigurations")
+    dot23 = load_lookup_csv(DOT23_LOOKUP_CSV)
+    overlap = set(dot23) & set(DOT1_LOOKUP)
+    if overlap:
+        raise SurveyLookupError(f"Trạm {sorted(overlap)} có cả trong DOT1_LOOKUP và CSV tra Đợt 2–3.")
 
     stations, ports = [], []
     for _, st in task02.iterrows():
@@ -152,6 +275,12 @@ def build_survey_raw():
                                 else "Số 'cổng sạc' theo trang; không rõ trụ 1 hay 2 đầu, số xe cùng lúc chưa biết."),
                     "generated_from_count": False,
                 })
+        elif sid in dot23:
+            if dot23[sid]["station"]["trang_nguon"] != row["link_chi_tiet"]:
+                raise SurveyLookupError(
+                    f"Trạm {sid}: trang đã tra {dot23[sid]['station']['trang_nguon']} khác link_chi_tiet "
+                    f"{row['link_chi_tiet']}.")
+            _apply_lookup(row, ports, sid, st["name"], dot23[sid], DOT23_LOOKUP_DATE)
         else:
             legacy = _blank(st["legacy_station_id"])
             for _, config in v6_ports[v6_ports["station_id"] == legacy].iterrows():
@@ -172,7 +301,10 @@ def build_survey_raw():
         has_car = any(p["station_id"] == sid and p["danh_cho"] == "O_TO" for p in ports)
         row["ready_for_db"] = bool(row["trang_thai_thuc_te"] == "DANG_HOAT_DONG" and has_coords and has_car)
         stations.append(row)
-    return pd.DataFrame(stations, columns=TRAM_COLUMNS), pd.DataFrame(ports, columns=CONG_COLUMNS)
+    ports_frame = pd.DataFrame(ports, columns=CONG_COLUMNS)
+    # Ghi kW thống nhất dạng số thực (120.0), kể cả khi có ô trống từ trang không ghi công suất.
+    ports_frame["cong_suat_kw"] = ports_frame["cong_suat_kw"].map(lambda v: "" if v == "" else float(v))
+    return pd.DataFrame(stations, columns=TRAM_COLUMNS), ports_frame
 
 
 # Phân trạm khảo sát cho HOST demo; trạm không có trong bảng thuộc host1.
@@ -183,8 +315,12 @@ STATION_OWNERS = {
     "host4@sharegrid.vn": [20, 21, 22],
 }
 DOT1_IDS = sorted(DOT1_LOOKUP)
-REASON_COUNT = ("Số xe sạc cùng lúc chưa xác minh; giả định mỗi 'cổng sạc' niêm yết trên "
-                "tramev.vn (11/12/2026) sạc được 1 xe cùng lúc.")
+# Quy tắc số xe do người dùng cung cấp ngày 11/12/2026: trụ VinFast thường sạc được 2 xe cùng lúc; nguồn
+# niêm yết đếm "cổng sạc" (đầu sạc), tức mỗi trụ 2 cổng, mỗi cổng sạc 1 xe. Đây là quy tắc chung, không phải số
+# khảo sát từng trạm, nên SURVEY_RAW vẫn để trống so_xe_sac_cung_luc.
+REASON_COUNT = ("Số xe sạc cùng lúc chưa khảo sát từng trạm. Quy tắc người dùng cung cấp 11/12/2026: trụ VinFast "
+                "thường sạc được 2 xe cùng lúc; tramev.vn (11/12/2026) đếm 'cổng sạc' (đầu sạc), tức mỗi trụ 2 cổng, "
+                "mỗi cổng sạc 1 xe. Giả định 1 cổng niêm yết = 1 xe cùng lúc; số cổng giữ đúng số niêm yết.")
 REASON_SOCKET = ("Ổ cắm thông thường 3,5 kW niêm yết, nguồn không ghi loại xe; giả định phục vụ xe máy "
                  "(AC_HOME, bật/tắt 1,0 kW theo bộ sạc 1.000 W của xe máy VinFast trong vehicle_model).")
 REASON_EVMAP = ("EV MAP chỉ ghi loại sạc và công suất, chưa có số cổng; giả định 1 cổng CCS2 để trạm "
