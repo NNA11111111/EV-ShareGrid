@@ -3,7 +3,6 @@ import 'dart:math';
 import 'package:ev_sharegrid/data/idempotency.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// Ghi lại đối số `max` của mọi lần gọi [nextInt].
 class _RecordingRandom implements Random {
   _RecordingRandom(this._inner);
 
@@ -23,10 +22,6 @@ class _RecordingRandom implements Random {
   bool nextBool() => _inner.nextBool();
 }
 
-/// V2-25: khóa idempotency trước đây sinh bằng `nextInt(1 << 32)`; trên web
-/// `1 << 32 == 0` nên `nextInt(0)` ném RangeError và request không được gửi.
-/// Chạy cả `flutter test --platform chrome test/idempotency_test.dart` để
-/// kiểm trên trình duyệt.
 void main() {
   test('khóa có dạng <prefix>-<32 ký tự hex>', () {
     expect(newIdempotencyKey('booking'), matches(r'^booking-[0-9a-f]{32}$'));
