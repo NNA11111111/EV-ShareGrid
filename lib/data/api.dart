@@ -71,9 +71,6 @@ class ApiClient extends ChangeNotifier {
   int? get lastRequestId => (_lastBooking?['request_id'] as num?)?.toInt();
   Map<String, dynamic>? get lastBooking => _lastBooking;
 
-  /// Header cho request không có body. Request có body JSON phải đi qua
-  /// [_writeJson] (hoặc [postJson]) để có `Content-Type: application/json`;
-  /// thiếu header đó gói `http` gán `text/plain` và FastAPI trả 422 (V2-21).
   Map<String, String> get _headers => {
     'Accept': 'application/json',
     if (_accessToken case final token?) 'Authorization': 'Bearer $token',

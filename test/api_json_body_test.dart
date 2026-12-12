@@ -8,10 +8,6 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 typedef _Call = Future<Object?> Function(ApiClient api);
 
-/// V2-21: mọi hàm gửi body JSON phải đặt `Content-Type: application/json`.
-/// Thiếu header đó gói `http` gán `text/plain; charset=utf-8` và FastAPI trả
-/// 422 ("Input should be a valid dictionary…"). Widget test dùng API giả nên
-/// không thấy lỗi này; ở đây bắt request thật bằng [MockClient].
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -79,7 +75,6 @@ void main() {
   });
 
   final writes = <String, (String, String, _Call)>{
-    // Bốn hàm lỗi V2-21: trước đây dùng `_client.post/patch` với `_headers`.
     'createVehicle': (
       'POST',
       '/api/v1/vehicles',
@@ -103,7 +98,6 @@ void main() {
         newPassword: 'secret-moi',
       ),
     ),
-    // Các hàm ghi khác: giữ cho mọi body JSON đi chung một đường.
     'submitBooking': (
       'POST',
       '/api/v1/requests',
