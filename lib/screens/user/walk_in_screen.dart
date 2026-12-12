@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/api.dart';
 import '../../data/charging_time.dart';
+import '../../data/idempotency.dart';
 import '../../data/job_poller.dart';
 import '../../theme.dart';
 import '../../widgets/common.dart';
@@ -80,9 +81,7 @@ class _WalkInScreenState extends State<WalkInScreen> {
 
   String _keyFor(String payload) {
     if (_idempotencyKey == null || _keyedPayload != payload) {
-      final random = Random.secure();
-      _idempotencyKey =
-          'walkin-${List.generate(4, (_) => random.nextInt(1 << 32).toRadixString(16).padLeft(8, '0')).join()}';
+      _idempotencyKey = newIdempotencyKey('walkin');
       _keyedPayload = payload;
     }
     return _idempotencyKey!;

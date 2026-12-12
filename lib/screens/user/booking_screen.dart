@@ -7,6 +7,7 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/api.dart';
 import '../../data/charging_time.dart';
+import '../../data/idempotency.dart';
 import '../../data/job_poller.dart';
 import '../../theme.dart';
 import '../../widgets/common.dart';
@@ -398,12 +399,7 @@ class _BookingScreenState extends State<BookingScreen> {
 
   String _keyFor(String payload) {
     if (_idempotencyKey == null || _keyedPayload != payload) {
-      final random = Random.secure();
-      final nonce = List.generate(
-        4,
-        (_) => random.nextInt(1 << 32).toRadixString(16).padLeft(8, '0'),
-      ).join();
-      _idempotencyKey = 'booking-$nonce';
+      _idempotencyKey = newIdempotencyKey('booking');
       _keyedPayload = payload;
     }
     return _idempotencyKey!;
