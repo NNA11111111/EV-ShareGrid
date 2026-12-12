@@ -28,6 +28,41 @@ void main() {
     expect(rows.single.metrics.status, 'FEASIBLE');
   });
 
+  test('report file milestones carry the scenario name and legacy variant', () {
+    final rows = BenchmarkPoint.parse({
+      'source': 'benchmark_real.json',
+      'data': {
+        'seed': 42,
+        'milestones': [
+          {
+            'name': 'overnight_r080_s42',
+            'request_count': 396,
+            'tariffs': [
+              {
+                'tariff': 'TOU',
+                'algorithms': [
+                  {
+                    'requested_algorithm': 'LLF',
+                    'actual_algorithms': ['LLF'],
+                    'variant': 'LLF cũ (trước EV-N04), 0a8d419',
+                    'status': 'FEASIBLE',
+                    'solve_ms': 12.5,
+                    'kpi': {'total_shortfall_kwh': 3.0},
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    expect(rows.single.milestone, '396');
+    expect(rows.single.scenarioName, 'overnight_r080_s42');
+    expect(rows.single.variant, 'LLF cũ (trước EV-N04), 0a8d419');
+    expect(rows.single.metrics.shortfallKwh, 3.0);
+  });
+
   test('empty benchmark history stays empty', () {
     expect(
       BenchmarkPoint.parse({'source': 'benchmark_result', 'results': []}),

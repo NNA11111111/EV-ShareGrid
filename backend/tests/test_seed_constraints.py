@@ -251,7 +251,13 @@ def test_motorbike_books_and_is_scheduled_on_demo_ac_home_station(client, db_con
     detail = http.get(f"/api/v1/stations/{motorbike_station['station_id']}").json()["data"]
     ac_home_ports = {p["port_id"] for p in detail["ports"] if p["connector_type"] == "AC_HOME"}
 
-    arrival = (datetime.now(TZ) + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+    # Bãi xe máy mở 06:00–22:00: chọn khung 4 giờ nằm trọn trong giờ mở cửa bất kể lúc chạy test.
+    now = datetime.now(TZ)
+    arrival = (now + timedelta(hours=1)).replace(minute=0, second=0, microsecond=0)
+    if not 6 <= arrival.hour <= 18:
+        arrival = arrival.replace(hour=7)
+        if arrival <= now:
+            arrival += timedelta(days=1)
     response = http.post("/api/v1/requests", json={
         "user_id": user["user_id"],
         "vehicle_id": user["vehicle_id"],

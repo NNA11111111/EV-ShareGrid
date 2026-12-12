@@ -95,6 +95,7 @@ class BenchmarkPoint {
           points.add(
             BenchmarkPoint._(
               milestone: count.toString(),
+              scenarioName: _text(milestone['name']),
               tariff: tariffName,
               requestedAlgorithm: _requiredText(
                 row['requested_algorithm'],

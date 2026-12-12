@@ -1,10 +1,14 @@
-"""Run reproducible API benchmarks against committed CSV scenario data.
+"""Benchmark EV-N07: đo các thuật toán qua POST /ai/benchmark trên kịch bản có SHA-256.
 
-The benchmark uses a committed data snapshot so it does not depend
-on which data branch happens to be checked out. Each cluster is submitted as
-its own POST /ai/benchmark snapshot, then cluster KPI are combined by request
-count and by slot. The CSV lacks delivered-energy and priority fields, so the
-benchmark uses 0 kWh delivered and priority 1.0, matching the prior baseline.
+Đường chính đọc data/benchmark/manifest.json (kịch bản tỷ lệ cầu/cung R, dữ liệu MÔ PHỎNG),
+kiểm SHA-256 từng file, dựng snapshot từng cụm (trạm không 24h gửi open_intervals hằng ngày),
+chạy mỗi biểu giá TOU/FLAT và tùy chọn LLF của mã cũ (git ref trước EV-N04) trong tiến trình
+riêng. Các hàm build_scenario/read_inputs giữ cho scripts/measure_llf_throughput.py (10.000
+request, LLF_THROUGHPUT_ONLY).
+
+    git archive 0a8d419 ai_engine | tar -x -C /tmp/legacy
+    python ai_engine/scripts/benchmark_real.py --legacy-dir /tmp/legacy \
+        --code-version <git SHA> --machine "<CPU, RAM, Docker>"
 """
 
 from __future__ import annotations
@@ -59,6 +63,56 @@ def parse_date_time(day: date, value: str) -> datetime:
 
 def iso(value: datetime) -> str:
     return value.isoformat(timespec="seconds")
+
+
+def _clock_minutes(value: str) -> int:
+    hours, minutes = map(int, value.split(":")[:2])
+    return 1440 if (hours, minutes) == (23, 59) else hours * 60 + minutes
+
+
+def station_hours(station: dict[str, str], start: datetime, end: datetime) -> dict[str, Any]:
+    """Giờ mở cửa trong horizon: 24h gửi open_time/close_time, còn lại open_intervals hằng ngày.
+
+    Hỗ trợ trạm mở qua đêm (đóng < mở) và "23:59" nghĩa là hết ngày; danh sách rỗng là
+    trạm đóng suốt horizon (schema Station của EV-N01).
+    """
+    if station["is_24h"].strip().lower() == "true":
+        return {"open_time": iso(start), "close_time": iso(end)}
+    opening = _clock_minutes(station["open_time"])
+    closing = _clock_minutes(station["close_time"])
+    spans: list[list[datetime]] = []
+    day = start.date() - timedelta(days=1)
+    while datetime.combine(day, time(), LOCAL_TZ) < end:
+        base = datetime.combine(day, time(), LOCAL_TZ)
+        span_start = max(base + timedelta(minutes=opening), start)
+        span_end = min(base + timedelta(minutes=closing if closing > opening else closing + 1440), end)
+        if span_start < span_end:
+            if spans and spans[-1][1] >= span_start:
+                spans[-1][1] = max(spans[-1][1], span_end)
+            else:
+                spans.append([span_start, span_end])
+        day += timedelta(days=1)
+    return {"open_intervals": [{"start_time": iso(a), "end_time": iso(b)} for a, b in spans]}
+
+
+def station_payload(station: dict[str, str], ports: list[dict[str, str]], start: datetime,
+                    end: datetime) -> dict[str, Any]:
+    return {
+        "station_id": int(station["station_id"]),
+        "station_power_kw": float(station["station_power_kw"]),
+        **station_hours(station, start, end),
+        "ports": [
+            {
+                "port_id": int(port["port_id"]),
+                "connector_type": port["connector_type"],
+                "control_type": port["control_type"],
+                "min_power_kw": float(port["min_power_kw"]),
+                "max_power_kw": float(port["max_power_kw"]),
+                "status": port["status"],
+            }
+            for port in ports
+        ],
+    }
 
 
 def read_inputs(ref: str) -> tuple[dict[str, list[dict[str, str]]], dict[str, str]]:
@@ -234,28 +288,9 @@ def build_scenario(
         ]
         station_payloads = []
         for station in stations_for_cluster:
-            if station["is_24h"].lower() != "true":
-                raise ValueError(
-                    f"Station {station['station_id']} is not 24h; the AI snapshot schema cannot represent a daily opening recurrence"
-                )
-            station_id = int(station["station_id"])
-            station_payloads.append({
-                "station_id": station_id,
-                "station_power_kw": float(station["station_power_kw"]),
-                "open_time": iso(snapshot_time),
-                "close_time": iso(horizon_end),
-                "ports": [
-                    {
-                        "port_id": int(port["port_id"]),
-                        "connector_type": port["connector_type"],
-                        "control_type": port["control_type"],
-                        "min_power_kw": float(port["min_power_kw"]),
-                        "max_power_kw": float(port["max_power_kw"]),
-                        "status": port["status"],
-                    }
-                    for port in ports_by_station[station_id]
-                ],
-            })
+            station_payloads.append(
+                station_payload(station, ports_by_station[int(station["station_id"])], snapshot_time, horizon_end)
+            )
         snapshots[cluster_text] = {
             "cluster_id": cluster_id,
             "input_version": f"scenario-{count}-cluster-{cluster_id}",
@@ -312,6 +347,7 @@ def aggregate_algorithm(
     weighted_on_time = 0.0
     total_requests = 0
     load_by_slot: Counter[str] = Counter()
+    max_cluster_ms = 0.0
 
     for cluster_id, response in cluster_responses.items():
         result = next(
@@ -332,6 +368,7 @@ def aggregate_algorithm(
         total_requests += count
         for item in result["schedules"]:
             load_by_slot[item["slot_start"]] += item["power_kw"]
+        max_cluster_ms = max(max_cluster_ms, result["solve_ms"])
         cluster_runs[cluster_id] = {
             "status": status,
             "actual_algorithm": result["algorithm"],
@@ -354,6 +391,7 @@ def aggregate_algorithm(
             cluster: row["fallback_reason"] for cluster, row in cluster_runs.items()
         },
         "solve_ms": total_solve_ms,
+        "solve_ms_max_cluster": max_cluster_ms,
         "kpi": None if "ERROR" in statuses else {
             "on_time_rate": weighted_on_time / total_requests if total_requests else 1.0,
             "total_shortfall_kwh": total_shortfall,
@@ -366,116 +404,290 @@ def aggregate_algorithm(
     }
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--dataset-ref",
-        default="HEAD",
-        help="Git ref with scenarios, catalog and tariff CSV (default: HEAD)",
-    )
-    args = parser.parse_args()
-    dataset_ref = subprocess.check_output(
-        ["git", "-C", str(ROOT), "rev-parse", f"{args.dataset_ref}^{{commit}}"], text=True
-    ).strip()
-    tables, hashes = read_inputs(dataset_ref)
-    tou_rows = tables["tariff_window_cleaned.csv"]
-    tou_rates = sorted({float(row["price_vnd_kwh"]) for row in tou_rows})
-    rates_key = "_".join(f"{rate:g}" for rate in tou_rates)
-    tou_mode = f"evn_tou_{rates_key}_vnd_kwh"
-    tou_sources = sorted({row["source_ref"] for row in tou_rows})
+MANIFEST = ROOT / "data" / "benchmark" / "manifest.json"
+MANIFEST_ALGORITHMS = ("MILP_MPC", "MASTER_LP", "LP_MPC", "LLF", "ASAP", "EDF", "FCFS", "EQUAL_SHARE")
+LEGACY_REF = "0a8d419"
+LEGACY_VARIANT = "LLF cũ (trước EV-N04)"
+TARIFF_VARIANTS = ("TOU", "FLAT")
+LEGACY_RUNNER = """
+import json, sys
+from fastapi.testclient import TestClient
+from ai_engine.main import app
+jobs = json.load(open(sys.argv[1], encoding="utf-8"))
+client = TestClient(app)
+out = {}
+for job in jobs:
+    body = {"scenario_id": job["scenario_id"], "algorithms": ["LLF"], "seed": job["seed"],
+            "repeats": 1, "snapshot": job["snapshot"]}
+    response = client.post("/ai/benchmark", json=body)
+    if response.status_code != 200:
+        raise SystemExit(job["key"] + ": " + str(response.status_code) + " " + response.text[:500])
+    out[job["key"]] = response.json()
+json.dump(out, open(sys.argv[2], "w", encoding="utf-8"))
+"""
+
+
+def sha256_lf(path: Path) -> str:
+    """SHA-256 trên nội dung chuẩn hóa LF, cùng quy ước với data/benchmark/manifest.json."""
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
+def read_local(path: Path) -> list[dict[str, str]]:
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def load_manifest(path: Path = MANIFEST, root: Path = ROOT) -> dict[str, Any]:
+    """Đọc manifest và dừng nếu SHA-256 của bất kỳ file kịch bản, catalog hay biểu giá lệch."""
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    expected = {entry["file"]: entry["sha256"] for entry in manifest["scenarios"]}
+    expected.update(manifest["catalog"])
+    expected.update({item["file"]: item["sha256"] for item in manifest["tariff_variants"].values()})
+    mismatched = sorted(name for name, digest in expected.items() if sha256_lf(root / name) != digest)
+    if mismatched:
+        raise ValueError("SHA-256 lệch manifest (sinh lại bằng scripts/generate_100k_data.py --ratio): "
+                         + ", ".join(mismatched))
+    return manifest
+
+
+def load_tables(root: Path = ROOT, manifest: dict[str, Any] | None = None) -> dict[str, Any]:
+    stations = read_local(root / "data" / "charging_station_cleaned.csv")
+    ports_by_station: dict[int, list[dict[str, str]]] = defaultdict(list)
+    for port in read_local(root / "data" / "port_cleaned.csv"):
+        ports_by_station[int(port["station_id"])].append(port)
+    variants = (manifest or {}).get("tariff_variants", {
+        "TOU": {"file": "data/tariff_window_cleaned.csv"},
+        "FLAT": {"file": "data/benchmark/tariff_flat_2700.csv"},
+    })
+    return {
+        "clusters": {int(row["cluster_id"]): float(row["grid_limit_kw"])
+                     for row in read_local(root / "data" / "grid_cluster.csv") if row["grid_limit_kw"]},
+        "stations": {int(row["station_id"]): row for row in stations if row["status"] == "ACTIVE"},
+        "ports": ports_by_station,
+        "tariffs": {name: read_local(root / item["file"]) for name, item in variants.items()},
+    }
+
+
+def manifest_snapshots(entry: dict[str, Any], tables: dict[str, Any],
+                       root: Path = ROOT) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """Snapshot từng cụm của một kịch bản manifest (chưa gắn biểu giá).
+
+    Request giữ connector_type và max_kw_snapshot của CSV (bãi Hướng B: ô tô CCS2 sạc AC qua
+    Type2); kịch bản bãi chỉ gửi trạm bãi. Không gửi time_budget_ms: dùng ngân sách mặc định.
+    """
+    rows = read_local(root / entry["file"])
+    start = datetime.fromisoformat(entry["window_start"])
+    last = max([datetime.fromisoformat(entry["window_end"])]
+               + [datetime.fromisoformat(row["departure_time"]) for row in rows])
+    horizon_slots = math.ceil((last - start) / SLOT)
+    end = start + horizon_slots * SLOT
+    by_cluster: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for row in rows:
+        by_cluster[row["cluster_id"]].append(row)
+    snapshots = {}
+    for cluster_text, requests in sorted(by_cluster.items()):
+        cluster_id = int(cluster_text)
+        if entry.get("lot_station_id") is not None:
+            station_ids = [int(entry["lot_station_id"])]
+        else:
+            station_ids = sorted(sid for sid, row in tables["stations"].items()
+                                 if int(row["cluster_id"]) == cluster_id)
+        snapshots[cluster_text] = {
+            "cluster_id": cluster_id,
+            "input_version": f"{entry['name']}-cluster-{cluster_id}",
+            "snapshot_time": iso(start),
+            "slot_minutes": 15,
+            "horizon_slots": horizon_slots,
+            "grid_limit_kw": tables["clusters"][cluster_id],
+            "stations": [station_payload(tables["stations"][sid], tables["ports"][sid], start, end)
+                         for sid in station_ids],
+            "tariffs": [],
+            "requests": [{
+                "request_id": int(row["request_id"]),
+                "station_id": int(row["station_id"]),
+                "connector_type": row["connector_type"],
+                "battery_capacity_kwh": float(row["battery_kwh_snapshot"]),
+                "current_soc_pct": float(row["soc_now"]),
+                "eta": float(row["eta"]),
+                "vehicle_max_kw": float(row["max_kw_snapshot"]),
+                "arrival_time": row["arrival_time"],
+                "departure_time": row["departure_time"],
+                "energy_needed_kwh": float(row["energy_needed_kwh"]),
+                "energy_delivered_kwh": 0.0,
+                "priority_weight": 1.0,
+                "status": row["status"],
+                "locked_port_id": None,
+            } for row in requests],
+        }
+    info = {"horizon_slots": horizon_slots, "horizon_end": iso(end),
+            "requests_by_cluster": {c: len(r) for c, r in sorted(by_cluster.items())}}
+    return snapshots, info
+
+
+def run_legacy(legacy_dir: Path, jobs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Chạy LLF của mã cũ (thư mục giải nén từ git ref) trong một tiến trình riêng."""
+    import os
+    import sys
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as folder:
+        source, target = Path(folder) / "jobs.json", Path(folder) / "out.json"
+        source.write_text(json.dumps(jobs), encoding="utf-8")
+        env = {**os.environ, "PYTHONPATH": str(legacy_dir)}
+        subprocess.run([sys.executable, "-c", LEGACY_RUNNER, str(source), str(target)],
+                       cwd=legacy_dir, env=env, check=True)
+        return json.loads(target.read_text(encoding="utf-8"))
+
+
+def _settings() -> dict[str, Any]:
+    from ai_engine import settings
+
+    return {name: getattr(settings, name) for name in (
+        "DEFAULT_TIME_BUDGET_MS", "LARGE_SCENARIO_TIME_BUDGET_MS", "SMALL_SCENARIO_REQUEST_LIMIT",
+        "DECOMPOSE_THRESHOLD", "MPC_BLOCK_MINUTES", "MPC_FINE_HOURS", "STATION_MILP_LIMIT",
+        "MASTER_LP_THREADS", "SOLVER_PROCESSES")}
+
+
+def _milestone(entry: dict[str, Any], info: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "name": entry["name"],
+        "kind": entry["kind"],
+        "scenario_type": entry["kind"],
+        "data_scenario_type": entry["kind"],
+        "benchmark_purpose": "DISPATCH_COMPARISON",
+        "profile": entry["profile"],
+        "seed": entry["seed"],
+        "target_ratio": entry["target_ratio"],
+        "request_count": entry["request_count"],
+        "file": entry["file"],
+        "sha256": entry["sha256"],
+        "lot_station_id": entry.get("lot_station_id"),
+        "window_start": entry["window_start"],
+        "window_end": entry["window_end"],
+        "clusters": {
+            cluster: {key: scope[key] for key in ("requests", "demand_kwh", "capacity_kwh", "actual_ratio")}
+            for cluster, scope in entry["clusters"].items()
+        },
+        **info,
+        "tariffs": [],
+    }
+
+
+def run_manifest(args: argparse.Namespace) -> dict[str, Any]:
+    manifest = load_manifest(Path(args.manifest))
+    tables = load_tables(ROOT, manifest)
+    names = set(filter(None, (args.scenarios or "").split(",")))
+    algorithms = [a for a in args.algorithms.split(",") if a]
+    tariffs = [t for t in args.tariffs.split(",") if t]
     client = TestClient(app)
-    milestones = []
-
-    for count in SCENARIOS:
-        snapshots, scenario = build_scenario(count, tables, hashes, dataset_ref)
-        tariff_results = []
-        algorithms = FAST_ALGORITHMS if count in THROUGHPUT_COUNTS else ALL_ALGORITHMS
-        request_counts = scenario["requests_by_cluster"]
-        for tariff_mode in ("fixed_2000_vnd_kwh", tou_mode):
+    milestones, legacy_jobs = [], []
+    for entry in manifest["scenarios"]:
+        if names and entry["name"] not in names:
+            continue
+        snapshots, info = manifest_snapshots(entry, tables)
+        milestone = _milestone(entry, info)
+        demand = {c: scope["demand_kwh"] for c, scope in entry["clusters"].items()}
+        for tariff in tariffs:
             responses = {}
-            for cluster_id, snapshot in snapshots.items():
-                snapshot["tariffs"] = tariffs_for(
-                    int(cluster_id),
-                    tariff_mode,
-                    datetime.fromisoformat(snapshot["snapshot_time"]),
-                    datetime.fromisoformat(snapshot["snapshot_time"])
-                    + int(snapshot["horizon_slots"]) * SLOT,
-                    tou_rows,
-                )
+            for cluster_text, snapshot in snapshots.items():
+                start = datetime.fromisoformat(snapshot["snapshot_time"])
+                end = start + snapshot["horizon_slots"] * SLOT
+                payload = {**snapshot, "tariffs": tariffs_for(int(cluster_text), tariff, start, end,
+                                                              tables["tariffs"][tariff])}
+                scenario_id = f"{entry['name']}-{tariff}-c{cluster_text}"
                 response = client.post("/ai/benchmark", json={
-                    "scenario_id": f"scenario-{count}-cluster-{cluster_id}-{tariff_mode}",
-                    "algorithms": list(algorithms),
-                    "seed": SEED,
-                    "repeats": 1,
-                    "snapshot": snapshot,
-                })
+                    "scenario_id": scenario_id, "algorithms": algorithms, "seed": SEED,
+                    "repeats": 1, "snapshot": payload})
                 if response.status_code != 200:
-                    raise RuntimeError(
-                        f"POST /ai/benchmark returned {response.status_code}: {response.text}"
-                    )
-                responses[cluster_id] = response.json()
-            tariff_results.append({
-                "tariff": tariff_mode,
-                "algorithms": [
-                    aggregate_algorithm(responses, request_counts, algorithm)
-                    for algorithm in algorithms
-                ],
-            })
-            print(f"{count} requests | {tariff_mode} | measured", flush=True)
-        milestones.append({**scenario, "tariffs": tariff_results})
+                    raise RuntimeError(f"{scenario_id}: POST /ai/benchmark {response.status_code}: {response.text}")
+                responses[cluster_text] = response.json()
+                if args.legacy_dir:
+                    legacy_jobs.append({"key": f"{entry['name']}|{tariff}|{cluster_text}",
+                                        "scenario_id": scenario_id, "seed": SEED, "snapshot": payload})
+            rows = []
+            for algorithm in algorithms:
+                row = aggregate_algorithm(responses, info["requests_by_cluster"], algorithm)
+                if row["kpi"] is not None:
+                    row["kpi"]["delivered_kwh"] = sum(demand.values()) - row["kpi"]["total_shortfall_kwh"]
+                row["fairness_by_cluster"] = {
+                    c: (r["kpi"] or {}).get("fairness") for c, r in row["cluster_results"].items()}
+                rows.append(row)
+            milestone["tariffs"].append({"tariff": tariff, "algorithms": rows})
+            summary = "; ".join(
+                f"{r['requested_algorithm']} {r['status']} thiếu {((r['kpi'] or {}).get('total_shortfall_kwh') or 0):.1f} kWh "
+                f"{r['solve_ms']:.0f} ms" for r in rows)
+            print(f"{entry['name']} | {tariff} | {summary}", flush=True)
+        milestones.append(milestone)
 
-    report = {
-        "title": "EV ShareGrid AI Engine measured benchmark",
+    if args.legacy_dir and legacy_jobs:
+        legacy = run_legacy(Path(args.legacy_dir), legacy_jobs)
+        for milestone in milestones:
+            demand = {c: scope["demand_kwh"] for c, scope in milestone["clusters"].items()}
+            for tariff in milestone["tariffs"]:
+                responses = {key.rsplit("|", 1)[1]: value for key, value in legacy.items()
+                             if key.startswith(f"{milestone['name']}|{tariff['tariff']}|")}
+                row = aggregate_algorithm(responses, milestone["requests_by_cluster"], "LLF")
+                if row["kpi"] is not None:
+                    row["kpi"]["delivered_kwh"] = sum(demand.values()) - row["kpi"]["total_shortfall_kwh"]
+                row["variant"] = f"{LEGACY_VARIANT}, {args.legacy_ref}"
+                tariff["algorithms"].append(row)
+        print(f"LLF cũ ({args.legacy_ref}): {len(legacy_jobs)} snapshot", flush=True)
+
+    tou = tables["tariffs"]["TOU"]
+    return {
+        "title": "EV ShareGrid AI Engine – benchmark EV-N07 trên kịch bản tỷ lệ cầu/cung R (dữ liệu MÔ PHỎNG)",
+        "label": args.label,
         "measured_on": datetime.now(LOCAL_TZ).date().isoformat(),
+        "measured_at": datetime.now(LOCAL_TZ).isoformat(timespec="seconds"),
         "seed": SEED,
+        "code_version": args.code_version,
+        "machine": args.machine,
+        "data_label": "SIMULATED",
+        "settings": _settings(),
         "source": {
-            "dataset_ref": dataset_ref,
-            "scenario_generation_seed": SEED,
-            "benchmark_seed": SEED,
-            "request_files": [f"data/scenario_{count}_requests.csv" for count in SCENARIOS],
-            "catalog_files": [path for path in hashes if "/scenario_" not in path],
-            "scenario_files": [path for path in hashes if "/scenario_" in path],
-            "sha256": hashes,
+            "manifest": str(Path(args.manifest).resolve().relative_to(ROOT)).replace("\\", "/"),
+            "manifest_sha256": sha256_lf(Path(args.manifest)),
+            "manifest_code_version": manifest["code_version"],
+            "catalog_sha256": manifest["catalog"],
+            "endpoint_client": "FastAPI TestClient POST /ai/benchmark, mỗi cụm một lượt gọi, không gửi time_budget_ms",
+            "legacy_llf": {"ref": args.legacy_ref, "variant": LEGACY_VARIANT} if args.legacy_dir else None,
             "assumptions": {
                 "energy_delivered_kwh": 0.0,
                 "priority_weight": 1.0,
-                "station_hours": "Active stations in source catalog are marked 24h.",
-                "connector_mismatch": "Requests retain the vehicle model connector; mismatches remain unmet and are counted in KPI.",
-                "cluster_execution": "Separate POST /ai/benchmark calls per cluster; aggregate cost, shortfall, solve_ms and violations by sum, on-time rate by request count, and peak from combined per-slot schedules.",
+                "station_hours": "Trạm 24h gửi open_time/close_time; trạm khác gửi open_intervals hằng ngày.",
+                "lot_scenarios": "Kịch bản bãi Hướng B chỉ gửi trạm bãi; ô tô CCS2 sạc AC qua Type2 (max_ac_kw).",
+                "cluster_execution": "Cộng chi phí, thiếu hụt, solve_ms và vi phạm theo cụm; on-time theo số request; đỉnh từ lịch gộp theo slot; solve_ms_max_cluster là cụm chậm nhất.",
             },
-            "endpoint_client": "FastAPI TestClient POST /ai/benchmark",
         },
         "tariffs": {
-            "fixed_2000_vnd_kwh": {"price_vnd_kwh": 2000.0},
-            tou_mode: {
-                "source": "data/tariff_window_cleaned.csv",
-                "rates_vnd_kwh": tou_rates,
-                "source_ref": " | ".join(tou_sources),
-            },
+            "TOU": {"source": manifest["tariff_variants"]["TOU"]["file"],
+                    "rates_vnd_kwh": sorted({float(row["price_vnd_kwh"]) for row in tou}),
+                    "label": manifest["tariff_variants"]["TOU"]["label"]},
+            "FLAT": {"source": manifest["tariff_variants"]["FLAT"]["file"],
+                     "price_vnd_kwh": manifest["tariff_variants"]["FLAT"]["price_vnd_kwh"],
+                     "label": manifest["tariff_variants"]["FLAT"]["label"]},
         },
-        "algorithms": list(ALL_ALGORITHMS),
-        "algorithms_at_1000_requests": list(FAST_ALGORITHMS),
-        "algorithms_at_10000_requests": list(FAST_ALGORITHMS),
+        "algorithms": algorithms + ([f"LLF ({LEGACY_VARIANT})"] if args.legacy_dir else []),
         "milestones": milestones,
     }
-    OUTPUT.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote {OUTPUT.relative_to(ROOT)}")
-    for milestone in milestones:
-        print(
-            f"{milestone['request_count']:>5} requests: "
-            f"{milestone['demand_kwh']:.12g} kWh / "
-            f"{milestone['capacity_kwh']:.12g} kWh = "
-            f"{milestone['utilization_ratio']:.12%}; "
-            f"long-stay >=8h: {milestone['long_stay_8h_or_more_count']}"
-        )
-        for tariff in milestone["tariffs"]:
-            for result in tariff["algorithms"]:
-                if result["requested_algorithm"] == "LLF":
-                    print(
-                        f"  {tariff['tariff']} LLF solve_ms={result['solve_ms']!r} "
-                        f"status={result['status']} shortfall_kwh="
-                        f"{(result['kpi'] or {}).get('total_shortfall_kwh')!r}"
-                    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--manifest", default=str(MANIFEST))
+    parser.add_argument("--scenarios", help="Tên kịch bản, cách nhau dấu phẩy (mặc định: tất cả)")
+    parser.add_argument("--algorithms", default=",".join(MANIFEST_ALGORITHMS))
+    parser.add_argument("--tariffs", default=",".join(TARIFF_VARIANTS))
+    parser.add_argument("--legacy-dir", help="Thư mục chứa ai_engine giải nén từ --legacy-ref (git archive)")
+    parser.add_argument("--legacy-ref", default=LEGACY_REF)
+    parser.add_argument("--code-version", required=True, help="git SHA của mã đang đo")
+    parser.add_argument("--machine", required=True, help="Mô tả máy đo (CPU, RAM, Docker)")
+    parser.add_argument("--label", default="main")
+    parser.add_argument("--output", default=str(OUTPUT))
+    args = parser.parse_args()
+    report = run_manifest(args)
+    Path(args.output).write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"Đã ghi {args.output}")
 
 
 if __name__ == "__main__":

@@ -138,8 +138,8 @@ void main() {
     final cluster =
         milestones[1]['tariffs'][0]['algorithms'][0]['cluster_results']['1']
             as Map<String, dynamic>;
-    // The older report lacks this field. Exercise the same UI with both versions.
-    cluster.putIfAbsent('fallback_reason', () => 'THRESHOLD_EXCEEDED');
+    // Older reports lack this field. Exercise the same UI with both versions.
+    cluster['fallback_reason'] = 'THRESHOLD_EXCEEDED';
 
     await _open(
       tester,
@@ -150,18 +150,18 @@ void main() {
     expect(find.byType(SimpleTable), findsOneWidget);
     expect(find.text('Nguồn: file benchmark_real.json'), findsOneWidget);
     expect(find.text('Chưa có benchmark thật'), findsNothing);
-    expect(find.text('Cố định 2.000 đ/kWh'), findsWidgets);
+    expect(find.text('Giá phẳng 2.700 đ/kWh (giả định)'), findsWidgets);
     expect(
       find.text('TOU EVN hạ áp 1.620 / 2.700 / 4.212 đ/kWh'),
       findsWidgets,
     );
-    expect(find.text('MILP_MPC'), findsWidgets);
-    expect(find.text('LLF + MILP_MPC'), findsWidgets);
+    expect(find.text('MASTER_LP'), findsWidgets);
+    expect(find.text('overnight_r050_s42\n249'), findsWidgets);
     expect(
-      find.text('Cụm 1 · LLF · FALLBACK · THRESHOLD_EXCEEDED'),
+      find.textContaining('LLF\nLLF cũ (trước EV-N04), 0a8d419'),
       findsWidgets,
     );
-    expect(find.text('10000\nbài test thông lượng LLF'), findsWidgets);
+    expect(find.textContaining('THRESHOLD_EXCEEDED'), findsWidgets);
     expect(find.text('—'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
