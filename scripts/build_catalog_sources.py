@@ -309,12 +309,16 @@ def build_survey_raw():
 
 # Phân trạm khảo sát cho HOST demo; trạm không có trong bảng thuộc host1.
 STATION_OWNERS = {
-    "host1@sharegrid.vn": [2, 3, 8, 11, 12],
-    "host2@sharegrid.vn": [13, 14, 15, 26],
-    "host3@sharegrid.vn": [5, 6, 9],
-    "host4@sharegrid.vn": [20, 21, 22],
+    "host1@sharegrid.vn": [2, 3, 8, 11, 12, 4, 7],
+    "host2@sharegrid.vn": [13, 14, 15, 26, 23, 25],
+    "host3@sharegrid.vn": [5, 6, 9, 10],
+    "host4@sharegrid.vn": [20, 21, 22, 16, 17, 18, 19, 24],
 }
 DOT1_IDS = sorted(DOT1_LOOKUP)
+# Trạm Đợt 2–3 đủ điều kiện (ready_for_db) sau lượt tra 11/12/2026, người dùng đồng ý kích hoạt sau khi benchmark
+# EV-N07 xong (12/12/2026). Cổng theo cùng quy tắc DEMO_SEED của Đợt 1.
+DOT23_ACTIVATE = [4, 7, 10, 16, 17, 18, 19, 23, 24, 25]
+DEMO_PORT_IDS = sorted(DOT1_IDS + DOT23_ACTIVATE)
 # Quy tắc số xe do người dùng cung cấp ngày 11/12/2026: trụ VinFast thường sạc được 2 xe cùng lúc; nguồn
 # niêm yết đếm "cổng sạc" (đầu sạc), tức mỗi trụ 2 cổng, mỗi cổng sạc 1 xe. Đây là quy tắc chung, không phải số
 # khảo sát từng trạm, nên SURVEY_RAW vẫn để trống so_xe_sac_cung_luc.
@@ -382,12 +386,14 @@ def build_demo_seed(survey_ports):
          "ly_do_gia_dinh": ("ADMIN duyệt cho demo (verified=TRUE) dù nguồn chỉ là niêm yết: nếu áp đúng quy tắc "
                             "verified chỉ khi TAI_CHO/NHA_VAN_HANH thì cụm 1–2 không còn trạm khảo sát nào đặt được. "
                             "Độ tin cậy thật thể hiện ở field_sources.")}
-        for sid in DOT1_IDS
+        for sid in DEMO_PORT_IDS
     ])
     port_rows = []
-    for sid in DOT1_IDS:
+    for sid in DEMO_PORT_IDS:
         rows = survey_ports[survey_ports["station_id"] == sid]
         for _, survey in rows.iterrows():
+            if survey["loai_dau"] == "KHAC" and survey["loai_dau_nguon"] != SOCKET and survey["so_luong"] != "":
+                raise SurveyLookupError(f"Trạm {sid}: nhóm cổng không rõ loại đầu nhưng có số cổng; cần quy tắc riêng.")
             if survey["loai_dau_nguon"] == SOCKET:
                 port_rows.append(_port_group(sid, "AC_HOME", 1.0, int(survey["so_luong"]), REASON_SOCKET, "XE_MAY"))
             elif survey["so_luong"] == "" or pd.isna(survey["so_luong"]):
@@ -409,6 +415,9 @@ def build_demo_seed(survey_ports):
 def main():
     os.makedirs(CATALOG_DIR, exist_ok=True)
     survey_stations, survey_ports = build_survey_raw()
+    ready = set(survey_stations.loc[survey_stations["ready_for_db"].astype(bool), "station_id"].astype(int))
+    if not set(DOT23_ACTIVATE) <= ready:
+        raise SurveyLookupError(f"Trạm kích hoạt chưa đủ điều kiện: {sorted(set(DOT23_ACTIVATE) - ready)}")
     demo_stations, overrides, demo_ports = build_demo_seed(survey_ports)
     outputs = {
         "survey_raw_stations.csv": survey_stations, "survey_raw_ports.csv": survey_ports,
