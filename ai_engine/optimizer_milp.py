@@ -770,7 +770,9 @@ def solve_master_lp(problem: NormProblem, time_budget_ms: int | None = None) -> 
         LOG.info("Master LP: validator từ chối nghiệm ghép: %s", report.violations[:3])
         broken = any(v.code == "COMMITMENT" for v in report.violations)
         return keep_seed(FallbackReason.COMMITMENT_INFEASIBLE if broken else FallbackReason.SOLVER_ERROR)
-    if not _better(p, combined, seed):
+    # Chỉ giữ LLF khi LLF tốt hơn hẳn; nghiệm ngang LLF (ví dụ cụm tải nhẹ, LLF đã đủ điện) vẫn là
+    # nghiệm hợp lệ của Master LP, không gắn nhãn FALLBACK vì đây là đường mặc định của API (EV-N07).
+    if _better(p, seed, combined):
         return keep_seed(FallbackReason.SEED_NOT_IMPROVED)
     timings["total"] = (perf_counter() - start) * 1000
     combined.stage_ms = timings
@@ -778,7 +780,13 @@ def solve_master_lp(problem: NormProblem, time_budget_ms: int | None = None) -> 
 
 
 def solve(problem: NormProblem) -> Solution:
-    """Đường mặc định của API: LP_MPC (cổng cố định) cho cụm vừa sức, Master LP khi vượt ngưỡng."""
+    """Đường mặc định của API: Master LP (gán cổng LLF, chia ngân sách trạm, giải trạm song song).
+
+    Chốt theo benchmark EV-N07 (11/12/2026, 22 kịch bản × TOU/FLAT, ai_engine/benchmark_real.json):
+    trên 60 lượt cụm mà LP_MPC chạy đường riêng (≤ DECOMPOSE_THRESHOLD request), Master LP thiếu
+    ít hơn ở 40 lượt, LP_MPC ở 9, chênh < 1 kWh ở 11; tổng thiếu 48.699 so với 68.622 kWh và tổng
+    solve_ms 371 so với 534 s. LP_MPC và MILP_MPC vẫn chạy được qua /ai/benchmark.
+    """
     # Có thể đổi cổng dự phòng trước khi xe bắt đầu sạc.
     changed = {}
     for rid,r in problem.requests.items():
@@ -794,7 +802,7 @@ def solve(problem: NormProblem) -> Solution:
     try:
         if p.time_budget_ms <= 1:
             raise TimeoutError("Ngân sách quá nhỏ để khởi tạo solver")
-        return solve_lp(p)
+        return solve_master_lp(p)
     except Exception as exc:
         logging.getLogger(__name__).info("Dùng LLF: %s",exc)
         left = max(0,int(p.time_budget_ms-1000*(perf_counter()-start)))

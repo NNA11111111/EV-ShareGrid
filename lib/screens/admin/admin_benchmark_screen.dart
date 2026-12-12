@@ -249,6 +249,9 @@ class _AdminBenchmarkScreenState extends State<AdminBenchmarkScreen> {
   /// `evn_tou_1620_2700_4212_vnd_kwh`, so no price is hard-coded here.
   String _tariff(String? value) {
     if (value == null) return '—';
+    // Báo cáo EV-N07 ghi mã biểu giá ngắn; giá phẳng là giả định (A01-1/4).
+    if (value == 'TOU') return 'TOU EVN hạ áp 1.620 / 2.700 / 4.212 đ/kWh';
+    if (value == 'FLAT') return 'Giá phẳng 2.700 đ/kWh (giả định)';
     final prices = RegExp(
       r'\d+',
     ).allMatches(value).map((match) => vnInt(int.parse(match[0]!))).join(' / ');

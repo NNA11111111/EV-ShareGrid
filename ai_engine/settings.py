@@ -53,7 +53,9 @@ STATION_MILP_LIMIT = positive("STATION_MILP_LIMIT", 80)
 FEASIBILITY_TIME_BUDGET_MS = positive("FEASIBILITY_TIME_BUDGET_MS", 1500)
 # Gộp thời gian theo MPC trong MILP: giữ slot 15 phút trong MPC_FINE_HOURS giờ đầu,
 # phần sau gộp thành khối MPC_BLOCK_MINUTES phút (15 = không gộp). Lịch trả về vẫn theo slot 15 phút.
-MPC_BLOCK_MINUTES = int(os.getenv("MPC_BLOCK_MINUTES", "15"))
+# Mặc định 30 phút / 2 giờ chốt theo quét EV-N07 (11/12/2026, TOU, R = 1,0 seed 42, 3 hồ sơ + 2 bãi):
+# Master LP thiếu 4.748 kWh so với 6.568 kWh khi không gộp, solve_ms tổng 38,7 so với 48,9 s.
+MPC_BLOCK_MINUTES = int(os.getenv("MPC_BLOCK_MINUTES", "30"))
 if MPC_BLOCK_MINUTES not in (15, 30, 60):
     raise ValueError("MPC_BLOCK_MINUTES phải là 15, 30 hoặc 60")
 MPC_FINE_HOURS = float(os.getenv("MPC_FINE_HOURS", "2"))

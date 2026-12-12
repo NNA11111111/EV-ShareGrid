@@ -40,7 +40,7 @@ def test_optimize_and_health() -> None:
     assert health["large_scenario_time_budget_ms"] == 2000
     assert health["small_scenario_request_limit"] == 300
     assert health["decompose_threshold"] == 250
-    assert (health["mpc_block_minutes"], health["mpc_fine_hours"]) == (15, 2)
+    assert (health["mpc_block_minutes"], health["mpc_fine_hours"]) == (30, 2)
     resp=client.post("/ai/optimize",json=snapshot())
     assert resp.status_code==200 and resp.json()["schedules"]
     assert resp.json()["kpi"]["cap_violations"]==0 and resp.headers["x-request-id"]
