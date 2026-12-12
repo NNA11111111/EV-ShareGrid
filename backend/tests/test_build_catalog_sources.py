@@ -2,7 +2,8 @@
 
 CSV tra cứu `data/catalog/tra_cuu_dot2_dot3_2026-12-11.csv` là đầu vào của
 `scripts/build_catalog_sources.py`; các file `data/catalog/survey_raw_*.csv` đã commit phải khớp nó.
-Đợt 2–3 chưa có cấu hình cổng DEMO_SEED nên vẫn PENDING và không đổi tập trạm ACTIVE/`port_cleaned.csv`.
+10 trạm Đợt 2–3 đủ điều kiện được kích hoạt (12/12/2026, sau benchmark EV-N07) bằng cấu hình cổng DEMO_SEED;
+các trạm còn lại vẫn PENDING. `port_cleaned.csv` đã commit phải khớp kết quả sinh lại.
 """
 
 from pathlib import Path
@@ -15,7 +16,7 @@ from scripts import import_catalog
 
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = ROOT / "data" / "catalog"
-# Trạm Đợt 2–3 đủ điều kiện ACTIVE (ready_for_db) sau lượt tra 11/12/2026; kích hoạt do người dùng quyết.
+# Trạm Đợt 2–3 đủ điều kiện ACTIVE (ready_for_db) sau lượt tra 11/12/2026; người dùng đồng ý kích hoạt sau N07.
 READY_DOT23 = {4, 7, 10, 16, 17, 18, 19, 23, 24, 25}
 
 
@@ -106,17 +107,37 @@ def test_ready_stations_have_status_coordinates_and_car_ports(survey):
         assert (ports.loc[ports["station_id"] == str(sid), "danh_cho"] == "O_TO").any()
 
 
-def test_dot2_dot3_stay_pending_and_active_catalog_is_unchanged(monkeypatch, tmp_path, lookup):
+def test_ready_dot2_dot3_stations_are_activated_and_the_rest_stay_pending(monkeypatch, tmp_path, lookup):
+    assert set(builder.DOT23_ACTIVATE) == READY_DOT23
     monkeypatch.setattr(import_catalog, "DATA_DIR", str(tmp_path))
     _, stations, ports, _ = import_catalog.clean_and_extract_catalogs()
     dot23 = stations[stations["station_id"].isin(set(lookup))]
-    assert len(dot23) == 76 and (dot23["status"] == "PENDING").all()
-    assert not ports["station_id"].isin(set(lookup)).any()
+    activated = dot23[dot23["station_id"].isin(READY_DOT23)]
+    assert len(activated) == 10 and (activated["status"] == "ACTIVE").all() and activated["verified"].all()
+    assert (dot23.loc[~dot23["station_id"].isin(READY_DOT23), "status"] == "PENDING").all()
+    pending_ports = ports["station_id"].isin(set(lookup) - READY_DOT23)
+    assert not pending_ports.any()
     active = set(stations.loc[stations["status"] == "ACTIVE", "station_id"])
-    assert active == set(builder.DOT1_LOOKUP) | {901, 902, 903, 904}
-    fresh = pd.read_csv(tmp_path / "port_cleaned.csv", dtype=str, keep_default_na=False)
-    committed = pd.read_csv(ROOT / "data" / "port_cleaned.csv", dtype=str, keep_default_na=False)
-    pd.testing.assert_frame_equal(fresh, committed)
+    assert active == set(builder.DOT1_LOOKUP) | READY_DOT23 | {901, 902, 903, 904}
+    for name in ("port_cleaned.csv", "charging_station_cleaned.csv"):
+        fresh = pd.read_csv(tmp_path / name, dtype=str, keep_default_na=False)
+        committed = pd.read_csv(ROOT / "data" / name, dtype=str, keep_default_na=False)
+        pd.testing.assert_frame_equal(fresh, committed, obj=name)
+
+
+def test_activated_ports_follow_listed_counts(survey):
+    _, survey_ports = survey
+    demo = _csv("demo_seed_ports.csv")
+    for sid in READY_DOT23:
+        listed = survey_ports[survey_ports["station_id"] == str(sid)]
+        configured = demo[demo["station_id"] == str(sid)]
+        counted = pd.to_numeric(listed["so_luong"], errors="coerce")
+        # Cổng có số niêm yết giữ đúng số; nhóm chỉ có kW (evmap) thành 1 cổng CCS2 giả định.
+        expected = int(counted.fillna(1).sum())
+        assert int(configured["so_cong"].astype(int).sum()) == expected, sid
+        sockets = listed["loai_dau_nguon"] == builder.SOCKET
+        assert int(configured.loc[configured["connector_type"] == "AC_HOME", "so_cong"].astype(int).sum()) == int(
+            counted[sockets].sum())
 
 
 def test_demo_count_reason_states_two_cars_per_post_one_per_listed_port(survey):
@@ -124,7 +145,7 @@ def test_demo_count_reason_states_two_cars_per_post_one_per_listed_port(survey):
     demo = _csv("demo_seed_ports.csv")
     counted = demo[demo["ly_do_gia_dinh"] == builder.REASON_COUNT]
     assert not counted.empty
-    assert set(counted["station_id"].astype(int)) <= set(builder.DOT1_LOOKUP)
+    assert set(counted["station_id"].astype(int)) <= set(builder.DEMO_PORT_IDS)
     assert "2 xe cùng lúc" in builder.REASON_COUNT and "1 cổng niêm yết = 1 xe" in builder.REASON_COUNT
     for _, port in counted.iterrows():
         source = survey_ports[(survey_ports["station_id"] == port["station_id"])

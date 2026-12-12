@@ -197,7 +197,7 @@ def test_manifest_matches_current_catalog_and_tariffs(manifest):
     assert throughput["purpose"] == "LLF_THROUGHPUT_ONLY"
     assert bs.file_sha256(ROOT / throughput["file"]) == throughput["sha256"]
     assert {cluster: item["total"] for cluster, item in manifest["ports_by_cluster"].items()} == {
-        "1": 289, "2": 189,
+        "1": 442, "2": 200,
     }
 
 
