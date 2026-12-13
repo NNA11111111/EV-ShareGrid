@@ -1,6 +1,6 @@
 FROM debian:bookworm-slim AS build
-ARG FLUTTER_VERSION=3.47.6
-ARG FLUTTER_SHA256=f1631b9c2c8b3529323db412b0d1beacf4a748f8783b0d7cf599a8fd5f461675
+ARG FLUTTER_VERSION=3.47.9
+ARG FLUTTER_SHA256=25ed8c3c29d51a7353f2a944310b478af8214920639524b19c50a19e6c044c5a
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl git unzip xz-utils \
  && rm -rf /var/lib/apt/lists/*
