@@ -182,9 +182,43 @@ def test_csv_export_has_vietnamese_header_and_simulated_labels(db_conn):
     assert by_metric["Tiết kiệm so với Sạc ngay"][:2] == ["12852.0", "VND"]
     assert by_metric["Đỉnh công suất theo lịch"][:2] == ["11.0", "kW"]
     assert by_metric["Tỷ lệ đúng hạn"][:2] == ["50.0", "%"]
-    assert by_metric["Tỷ lệ NO_SHOW"][:2] == ["25.0", "%"]
+    assert by_metric["Tỷ lệ không đến"][:2] == ["25.0", "%"]
     fee = by_metric["Phí dịch vụ"]
     assert fee[0] == "" and fee[2].startswith("Chưa tính")
+    notes = " ".join(row[3] for row in rows[1:]) + " " + response.content.decode("utf-8-sig")
+    for column in ("charging_session", "cost_service_vnd", "reference_cost_vnd", "station_id",
+                   "NO_SHOW", "DONE", "telemetry"):
+        assert column not in notes, column
+
+
+def test_report_notes_use_plain_words_not_column_names(db_conn):
+    with db_conn.cursor() as cursor:
+        host, station_id, _, _ = seed_november(cursor)
+    db_conn.commit()
+    app.dependency_overrides[get_current_user] = lambda: host
+
+    body = report(station_id).json()
+
+    for text in (body["service_fee"]["note"], body["cost"]["method"], body["simulated_note"]):
+        for column in ("charging_session", "cost_service_vnd", "reference_cost_vnd", "Σ",
+                       "telemetry", "commit"):
+            assert column not in text, (column, text)
+
+
+@pytest.mark.parametrize("name", ["=HYPERLINK(\"http://x\")", "+1+1", "-2+3", "@SUM(A1)", "\tTab"])
+def test_csv_cells_that_look_like_formulas_are_neutralised(db_conn, name):
+    with db_conn.cursor() as cursor:
+        host, station_id, _, _ = seed_november(cursor)
+        cursor.execute("UPDATE charging_station SET name = %s WHERE station_id = %s", (name, station_id))
+    db_conn.commit()
+    app.dependency_overrides[get_current_user] = lambda: host
+
+    response = report(station_id, format="csv")
+
+    rows = list(csv.reader(io.StringIO(response.content.decode("utf-8-sig"))))
+    by_metric = {row[0]: row[1:] for row in rows[1:]}
+    assert by_metric["Trạm"][0] == "'" + name
+    assert by_metric["Tiết kiệm so với Sạc ngay"][0] == "12852.0"
 
 
 def test_host_only_sees_reports_of_own_stations(db_conn):

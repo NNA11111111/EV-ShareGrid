@@ -31,11 +31,9 @@ from backend.clock import SLOT, VN_TZ, vn_iso
 
 SHORTFALL_TOLERANCE_KWH = 0.005
 OPEN_STATUSES = ("PENDING", "SCHEDULED", "CONFIRMED", "CHARGING")
-SERVICE_FEE_NOTE = (
-    "Chưa tính: chưa chốt phí dịch vụ theo phiên hay theo kWh (charging_session.cost_service_vnd "
-    "chưa được ghi)."
-)
-SIMULATED_NOTE = "Mô phỏng: điện năng ước tính theo lịch đã commit, không có telemetry."
+SERVICE_FEE_NOTE = "Chưa tính phí dịch vụ vì chưa chốt cách thu (theo phiên hay theo kWh)."
+SIMULATED_NOTE = "Mô phỏng: điện năng ước tính theo lịch đã chốt, chưa có số đo từ trạm."
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 def month_bounds(month: str) -> tuple[datetime, datetime]:
@@ -143,9 +141,10 @@ def _costs(cursor: Any, cluster_id: int, done: list[dict[str, Any]]) -> dict[str
         "savings_vnd": float(money(savings)),
         "requests_without_reference": without_reference,
         "method": (
-            "Tiền theo lịch = Σ tiền điện các phiên DONE; Sạc ngay = sạc liên tục từ giờ đến với "
-            "min(công suất cổng, xe) tới đủ lượng điện đã nạp (cùng cách tính reference_cost_vnd). "
-            "Tiết kiệm chỉ tính trên request có mốc so sánh."
+            "Tiền theo lịch là tổng tiền điện các phiên đã hoàn thành. Sạc ngay là mốc tham chiếu: "
+            "sạc liên tục từ giờ đến với công suất nhỏ hơn giữa cổng và xe tới khi đủ lượng điện "
+            "đã nạp, giống mốc trên màn Kết quả lịch sạc. Tiết kiệm chỉ tính trên yêu cầu có mốc "
+            "so sánh."
         ),
     }
 
@@ -225,7 +224,12 @@ CSV_HEADER = ("Chỉ số", "Giá trị", "Đơn vị", "Ghi chú")
 
 
 def _cell(value: Any) -> str:
-    return "" if value is None else str(value)
+    if value is None:
+        return ""
+    text = str(value)
+    if not isinstance(value, (int, float, Decimal)) and text.startswith(FORMULA_PREFIXES):
+        return "'" + text
+    return text
 
 
 def _pct(rate: float | None) -> float | None:
@@ -238,13 +242,13 @@ def to_csv(report: dict[str, Any]) -> str:
     requests, energy, cost, peak = report["requests"], report["energy"], report["cost"], report["peak"]
     on_time, no_show = report["on_time"], report["no_show"]
     rows = [
-        ("Trạm", report["station_name"], "", f"station_id {report['station_id']}"),
+        ("Trạm", report["station_name"], "", f"Mã trạm #{report['station_id']}"),
         ("Tháng", report["month"], "", f"{report['period_start']} → {report['period_end']}"),
         ("Số yêu cầu (theo giờ đến)", requests["total"], "yêu cầu", ""),
-        ("Hoàn thành (DONE)", requests["done"], "yêu cầu", ""),
-        ("Không đến (NO_SHOW)", requests["no_show"], "yêu cầu", ""),
-        ("Đã hủy (CANCELLED)", requests["cancelled"], "yêu cầu", ""),
-        ("Thất bại (FAILED)", requests["failed"], "yêu cầu", ""),
+        ("Hoàn thành", requests["done"], "yêu cầu", ""),
+        ("Không đến", requests["no_show"], "yêu cầu", ""),
+        ("Đã hủy", requests["cancelled"], "yêu cầu", ""),
+        ("Thất bại", requests["failed"], "yêu cầu", ""),
         ("Đang mở", requests["open"], "yêu cầu", ""),
         ("Số phiên sạc", energy["sessions"], "phiên", simulated),
         ("Tổng điện năng đã nạp", energy["total_kwh"], "kWh", simulated),
@@ -253,13 +257,13 @@ def to_csv(report: dict[str, Any]) -> str:
         ("Tiền điện nếu Sạc ngay", cost["charge_now_cost_vnd"], "VND",
          "Mốc tham chiếu" + (" · Mô phỏng" if simulated else "")),
         ("Tiết kiệm so với Sạc ngay", cost["savings_vnd"], "VND", simulated),
-        ("Request không có mốc Sạc ngay", cost["requests_without_reference"], "yêu cầu", ""),
+        ("Yêu cầu không có mốc Sạc ngay", cost["requests_without_reference"], "yêu cầu", ""),
         ("Đỉnh công suất theo lịch", peak["peak_kw"], "kW", f"slot {_cell(peak['peak_slot_start'])}"),
         ("Trần công suất trạm", peak["station_power_kw"], "kW", "Cấu hình"),
         ("Đỉnh so với trần", peak["peak_pct_of_cap"], "%", ""),
         ("Số slot vượt trần", peak["slots_over_cap"], "slot", ""),
-        ("Tỷ lệ đúng hạn", _pct(on_time["rate"]), "%", f"{on_time['on_time']}/{on_time['done']} request DONE"),
-        ("Tỷ lệ NO_SHOW", _pct(no_show["rate"]), "%", f"{no_show['count']}/{requests['total']} yêu cầu"),
+        ("Tỷ lệ đúng hạn", _pct(on_time["rate"]), "%", f"{on_time['on_time']}/{on_time['done']} yêu cầu hoàn thành"),
+        ("Tỷ lệ không đến", _pct(no_show["rate"]), "%", f"{no_show['count']}/{requests['total']} yêu cầu"),
         ("Phí dịch vụ", report["service_fee"]["service_fee_vnd"], "VND", report["service_fee"]["note"]),
     ]
     buffer = io.StringIO()

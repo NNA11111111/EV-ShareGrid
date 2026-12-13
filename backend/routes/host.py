@@ -172,13 +172,12 @@ def create_host_station(
                         cluster_id, owner_id, name, address, province, area_label,
                         supported_vehicle_type, status, lat, lng, location,
                         open_time, close_time, is_24h, verified,
-                        station_power_kw, service_fee_vnd, field_sources
+                        station_power_kw, service_fee_vnd, source_type, source_ref, field_sources
                     ) VALUES (
                         %s, %s, %s, %s, %s, %s, %s, 'PENDING', %s, %s,
                         CASE WHEN %s IS NULL THEN NULL
                              ELSE ST_SetSRID(ST_MakePoint(%s, %s), 4326) END,
-                        %s, %s, %s, FALSE, %s, %s,
-                        -- Chủ trạm tự khai các trường trong form: nhãn NHA_VAN_HANH.
+                        %s, %s, %s, FALSE, %s, %s, 'REAL', 'HOST_SELF_DECLARED',
                         '{"coordinates": "NHA_VAN_HANH", "open_hours": "NHA_VAN_HANH",
                           "station_power_kw": "NHA_VAN_HANH", "service_fee_vnd": "NHA_VAN_HANH"}'::jsonb
                     )

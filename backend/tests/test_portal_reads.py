@@ -73,7 +73,10 @@ def test_host_stations_filters_owner_and_embeds_owned_ports(monkeypatch):
 def test_admin_station_status_filter(monkeypatch):
     db = setup(monkeypatch, admin, "ADMIN", [{"station_id": 12, "status": "PENDING"}])
     result = client.get("/api/v1/admin/stations?status=PENDING")
-    assert result.json() == {"count": 1, "data": [{"station_id": 12, "status": "PENDING"}]}
+    body = result.json()
+    assert body["count"] == 1
+    assert body["data"][0]["station_id"] == 12 and body["data"][0]["status"] == "PENDING"
+    assert isinstance(body["data"][0]["review_warnings"], list)
     assert db.executed[0][1] == ("PENDING", "PENDING")
     assert client.get("/api/v1/admin/stations?status=REJECTED").status_code == 422
 
