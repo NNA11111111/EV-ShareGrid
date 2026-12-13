@@ -23,7 +23,10 @@ Kiểm chứng:
 
 ## Giai đoạn 6 – Cổng Chủ trạm và Quản trị
 
-Nhánh `feat/gd6-cong-chu-tram-quan-tri`, xếp trên nhánh GĐ2 (cùng sửa `host_report.py`, `host_schedule_screen.dart`); sau khi GĐ2 merge thì rebase lại lên `develop`.
+Nhánh `feature/gd6-cong-chu-tram-quan-tri` (hook pre-push chỉ nhận `feature/`, không nhận `feat/`), xếp trên nhánh GĐ2 (cùng sửa `host_report.py`, `host_schedule_screen.dart`); sau khi GĐ2 merge thì rebase lại lên `develop`.
+
+- PR monster9k/ev-sharegrid#95 · PR NNA11111111/EV-ShareGrid#28 (cherry-pick cùng commit, xếp trên NNA #26). Chưa merge.
+- `scripts/test.sh backend`: 442 passed.
 
 | Mã | Trạng thái | Việc đã làm |
 |---|---|---|
