@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_web_plugins/url_strategy.dart';
 import 'package:go_router/go_router.dart';
+import 'package:google_fonts/google_fonts.dart';
 
 import 'data/api.dart';
 import 'router.dart';
@@ -10,6 +11,7 @@ import 'widgets/web_shell.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   usePathUrlStrategy();
+  GoogleFonts.config.allowRuntimeFetching = false;
   await apiClient.restoreSession();
   runApp(EvShareGridApp());
 }

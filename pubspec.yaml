@@ -29,6 +29,8 @@ flutter:
   uses-material-design: true
   assets:
     - assets/fonts/roboto/OFL.txt
+    - assets/fonts/bricolage_grotesque/
+    - assets/fonts/plus_jakarta_sans/
     - ai_engine/samples/page20_input.json
   fonts:
     - family: Roboto

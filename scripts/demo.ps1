@@ -146,7 +146,7 @@ try {
     Write-Host "Mở trình duyệt: http://localhost:$Port"
     Write-Host 'Tài khoản demo: user1@sharegrid.vn, host1@sharegrid.vn, admin@sharegrid.vn'
     Write-Host 'Nút demo điền email. Nhập mật khẩu của tài khoản trên màn hình đăng nhập.'
-    & flutter run -d chrome --web-hostname localhost --web-port $Port --no-web-resources-cdn "--dart-define=API_BASE_URL=$apiBase" --dart-define=DEMO_OFFLINE=true
+    & flutter run -d chrome --web-hostname localhost --web-port $Port --no-web-resources-cdn "--dart-define=API_BASE_URL=$apiBase"
     if ($LASTEXITCODE -ne 0) { throw "Flutter thoát với mã $LASTEXITCODE. Kiểm tra Chrome và thông báo phía trên." }
 } catch {
     Write-Host "Lỗi demo: $($_.Exception.Message)" -ForegroundColor Red
