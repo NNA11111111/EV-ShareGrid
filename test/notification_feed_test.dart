@@ -30,6 +30,7 @@ class _Backend {
   final calls = <String>[];
   final streamRequests = <http.BaseRequest>[];
   final aborted = <int>[];
+  bool abortWithError = false;
   StreamController<List<int>>? live;
 
   late final client = ApiClient(
@@ -60,6 +61,9 @@ class _Backend {
           unawaited(
             request.abortTrigger?.then((_) {
               aborted.add(index);
+              if (abortWithError) {
+                controller.addError(http.RequestAbortedException(request.url));
+              }
               controller.close();
             }),
           );
@@ -110,6 +114,22 @@ void main() {
     expect(request.headers['Last-Event-ID'], '56');
     expect(received.map((r) => r['notif_id']), [57, 58]);
     expect(received.first, row);
+  });
+
+  test('luồng SSE bị hủy chủ động thì kết thúc êm, không ném lỗi', () async {
+    final backend = _Backend()..streams.add(_event(_row(57)));
+    final api = await backend.signIn();
+
+    final stream = await api.openNotificationStream();
+    final received = <Map<String, dynamic>>[];
+    final done = stream.forEach(received.add);
+    await pumpEventQueue();
+    backend.live!.addError(
+      http.RequestAbortedException(Uri.parse('https://api.example.test')),
+    );
+
+    await expectLater(done, completes);
+    expect(received.map((r) => r['notif_id']), [57]);
   });
 
   test('luồng SSE lỗi HTTP ném ApiException', () async {
@@ -203,6 +223,24 @@ void main() {
     final calls = backend.calls.length;
     await tester.pump(const Duration(minutes: 10));
     expect(backend.calls.length, calls);
+  });
+
+  testWidgets('stop ngắt luồng: lỗi RequestAborted không bị lộ ra ngoài', (
+    tester,
+  ) async {
+    final backend = _Backend()
+      ..abortWithError = true
+      ..streams.add('');
+    final api = await tester.runAsync(backend.signIn);
+    final feed = NotificationFeed(api!)..start();
+    await tester.pump();
+    expect(feed.mode, NotificationFeedMode.live);
+
+    feed.stop();
+    await tester.pump();
+    expect(backend.aborted, [0]);
+    expect(feed.mode, NotificationFeedMode.idle);
+    feed.dispose();
   });
 
   testWidgets('dừng khi bị ẩn, chạy lại khi hiện', (tester) async {

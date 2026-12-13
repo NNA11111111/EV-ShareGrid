@@ -86,10 +86,25 @@ class FakeAI:
         return Response()
 
 
+class FakeHealth:
+    def __init__(self, algorithms):
+        self.algorithms = algorithms
+        self.status_code = 200
+
+    def __call__(self, url, *, timeout):
+        assert url == "http://ai-engine.test/health"
+        return self
+
+    def json(self):
+        return {"algorithms": self.algorithms}
+
+
 @pytest.fixture
 def fake_ai(monkeypatch) -> FakeAI:
     ai = FakeAI()
     monkeypatch.setattr(admin_benchmark.httpx, "post", ai)
+    monkeypatch.setattr(admin_benchmark.httpx, "get",
+                        FakeHealth(["LLF", "FCFS", "EDF", "EQUAL_SHARE", "ASAP", "MILP_MPC", "LP_MPC", "MASTER_LP"]))
     return ai
 
 
@@ -154,7 +169,7 @@ def test_running_the_same_scenario_and_algorithm_again_increments_repeat_no(db_c
 def test_scenarios_lists_db_rows_and_unregistered_ai_scenarios_with_runnable_flag(db_conn, fake_ai):
     with db_conn.cursor() as cursor:
         cursor.execute("INSERT INTO simulation_scenario (name, active_requests) "
-                       "VALUES ('Kịch bản Thực nghiệm 500 requests', 500) RETURNING scenario_id")
+                       "VALUES ('Kịch bản Thực nghiệm 777 requests', 777) RETURNING scenario_id")
         described_only = cursor.fetchone()[0]
     db_conn.commit()
 
@@ -165,7 +180,7 @@ def test_scenarios_lists_db_rows_and_unregistered_ai_scenarios_with_runnable_fla
     [seeded] = [r for r in rows if r["scenario_id"] == described_only]
     assert seeded["runnable"] is False
     assert seeded["is_simulated"] is True
-    assert seeded["active_requests"] == 500
+    assert seeded["active_requests"] == 777
     [demo] = [r for r in rows if r["ai_scenario_id"] == "demo"]
     assert demo["scenario_id"] is None and demo["runnable"] is True
 
@@ -183,7 +198,7 @@ def test_scenarios_lists_db_rows_and_unregistered_ai_scenarios_with_runnable_fla
 def test_a_described_only_scenario_cannot_be_run_and_an_unknown_one_is_404(db_conn, fake_ai):
     with db_conn.cursor() as cursor:
         cursor.execute("INSERT INTO simulation_scenario (name, active_requests) "
-                       "VALUES ('Chỉ mô tả', 100) RETURNING scenario_id")
+                       "VALUES ('Chỉ mô tả', 333) RETURNING scenario_id")
         described_only = cursor.fetchone()[0]
     db_conn.commit()
 
@@ -269,3 +284,66 @@ def test_only_admin_can_use_the_benchmark_lab(db_conn, fake_ai):
     assert CLIENT.get("/api/v1/admin/benchmark/scenarios").status_code == 403
     assert run(scenario_id="demo", algorithms=["LLF"]).status_code == 403
     assert fake_ai.calls == []
+
+
+def test_a_sequence_left_behind_by_old_seed_data_is_reported_as_409_not_503(db_conn, fake_ai):
+    with db_conn.cursor() as cursor:
+        cursor.execute("INSERT INTO simulation_scenario (scenario_id, name, active_requests) VALUES (1, 'Cũ', 100)")
+        cursor.execute("SELECT setval(pg_get_serial_sequence('simulation_scenario', 'scenario_id'), 1, false)")
+    db_conn.commit()
+
+    response = run(scenario_id="demo", algorithms=["LLF"])
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "BENCHMARK_ID_CONFLICT"
+
+
+def test_scenarios_list_the_algorithms_the_ai_engine_reports(db_conn, fake_ai, monkeypatch):
+    monkeypatch.setattr(admin_benchmark.httpx, "get", FakeHealth(["LLF", "FCFS", "MILP_MPC", "NSGA_II"]))
+
+    body = CLIENT.get("/api/v1/admin/benchmark/scenarios").json()
+
+    assert body["algorithms"] == ["MILP_MPC", "LLF", "FCFS"]
+    assert body["algorithms_source"] == "AI_ENGINE"
+
+
+def test_scenarios_fall_back_to_the_contract_when_the_ai_engine_is_down(db_conn, fake_ai, monkeypatch):
+    def down(url, *, timeout):
+        raise admin_benchmark.httpx.ConnectError("down")
+
+    monkeypatch.setattr(admin_benchmark.httpx, "get", down)
+
+    body = CLIENT.get("/api/v1/admin/benchmark/scenarios").json()
+
+    assert body["algorithms"] == [algorithm.value for algorithm in admin_benchmark.Algorithm]
+    assert "NSGA_II" not in body["algorithms"] and "CP_SAT" not in body["algorithms"]
+    assert body["algorithms_source"] == "CONTRACT"
+
+
+def test_a_seeded_100_request_scenario_runs_per_cluster_and_saves_one_merged_result(db_conn, fake_ai):
+    with db_conn.cursor() as cursor:
+        cursor.execute("INSERT INTO simulation_scenario (name, seed, active_requests) "
+                       "VALUES ('Kịch bản Test 100 requests', 42, 100) RETURNING scenario_id")
+        scenario_id = cursor.fetchone()[0]
+    db_conn.commit()
+
+    listed = CLIENT.get("/api/v1/admin/benchmark/scenarios").json()["data"]
+    [row] = [r for r in listed if r["scenario_id"] == scenario_id]
+    assert row["runnable"] is True and row["run_source"] == "SCENARIO_FILE"
+
+    response = run(scenario_id=scenario_id, algorithms=["LLF"])
+
+    assert response.status_code == 200, response.text
+    sent = [call["json"] for call in fake_ai.calls]
+    assert [call["scenario_id"] for call in sent] == [f"db-{scenario_id}-c1", f"db-{scenario_id}-c2"]
+    assert sum(len(call["snapshot"]["requests"]) for call in sent) == 100
+    assert all(call["snapshot"]["tariffs"] for call in sent)
+    [saved] = response.json()["results"]
+    metrics = saved["metrics_json"]
+    assert metrics["n_requests"] == 100
+    assert metrics["solve_ms"] == 20.0
+    assert metrics["total_cost_vnd"] == 11000.0
+    assert sorted(metrics["cluster_results"]) == ["1", "2"]
+    assert metrics["is_simulated"] is True
+    [summary] = response.json()["summary"]
+    assert summary["algorithm"] == "LLF" and summary["actual_algorithms"] == ["LLF"]

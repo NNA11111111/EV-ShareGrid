@@ -22,7 +22,6 @@ import json
 import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 from backend.db import transaction
@@ -36,6 +35,7 @@ RETRY_BASE_SECONDS = 5.0
 MAX_BACKOFF_SECONDS = 300.0
 MAX_EVENT_ATTEMPTS = 8
 REQUEUE_BATCH = 100
+ORPHAN_EVENT_GRACE_SECONDS = 600
 
 
 @dataclass(frozen=True)
@@ -279,14 +279,24 @@ def requeue_due_events(*, limit: int = REQUEUE_BATCH) -> int:
         cursor.execute(
             """
             SELECT event_id, cluster_id, event_type, payload_json
-            FROM outbox_event
-            WHERE status = 'FAILED' AND cluster_id IS NOT NULL
-              AND COALESCE(next_attempt_at, created_at) <= clock_timestamp()
-            ORDER BY event_id
-            FOR UPDATE SKIP LOCKED
+            FROM outbox_event e
+            WHERE e.cluster_id IS NOT NULL
+              AND (
+                (e.status = 'FAILED' AND COALESCE(e.next_attempt_at, e.created_at) <= clock_timestamp())
+                OR (
+                  e.status = 'PENDING'
+                  AND e.created_at <= clock_timestamp() - %s * INTERVAL '1 second'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM optimization_job j
+                    WHERE j.status IN ('QUEUED', 'RUNNING') AND e.event_id = ANY(j.event_ids)
+                  )
+                )
+              )
+            ORDER BY e.event_id
+            FOR UPDATE OF e SKIP LOCKED
             LIMIT %s
             """,
-            (int(limit),),
+            (float(ORPHAN_EVENT_GRACE_SECONDS), int(limit)),
         )
         for event_id, cluster_id, event_type, payload in cursor.fetchall():
             payload = payload or {}

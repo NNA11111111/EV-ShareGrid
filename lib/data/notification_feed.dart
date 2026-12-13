@@ -146,7 +146,7 @@ class NotificationFeed extends ChangeNotifier {
   void _close() {
     _timer?.cancel();
     _timer = null;
-    unawaited(_subscription?.cancel());
+    _subscription?.cancel().ignore();
     _subscription = null;
     if (_abort case final abort? when !abort.isCompleted) abort.complete();
     _abort = null;

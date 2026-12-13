@@ -426,13 +426,15 @@ def load_history(cursor, history: History) -> dict:
         raise RuntimeError(f"Chỉ khớp {matched}/{len(history.vehicles)} xe với user CSV 100k; "
                            "DB đã có user/xe khác trùng ID, email hoặc biển số.")
 
+    port_ids = _db_port_ids(cursor, history.sessions)
     cursor.execute("SELECT COALESCE(MAX(request_id), 0) FROM charging_request")
     request_base = cursor.fetchone()[0]
     cursor.execute("SELECT COALESCE(MAX(session_id), 0) FROM charging_session")
     session_base = cursor.fetchone()[0]
     requests = [{**row, "request_id": row["request_id"] + request_base, "scenario_id": scenario_id}
                 for row in history.requests]
-    sessions = [{**row, "session_id": index + session_base, "request_id": row["request_id"] + request_base}
+    sessions = [{**row, "session_id": index + session_base, "request_id": row["request_id"] + request_base,
+                 "port_id": port_ids[row["port_id"]]}
                 for index, row in enumerate(history.sessions, start=1)]
     _copy(cursor, "charging_request", REQUEST_COLUMNS, requests)
     _copy(cursor, "charging_session", SESSION_COLUMNS, sessions)
@@ -440,6 +442,37 @@ def load_history(cursor, history: History) -> dict:
                                "charging_request": "request_id", "charging_session": "session_id"})
     return {"scenario_id": scenario_id, "requests": len(requests), "sessions": len(sessions),
             "users": len(history.users), "vehicles": len(history.vehicles)}
+
+
+def _db_port_ids(cursor, sessions: list[dict], data_dir: Path = DATA_DIR) -> dict[int, int]:
+    wanted = {row["port_id"] for row in sessions}
+    codes = {
+        int(row["port_id"]): (int(row["station_id"]), row["port_code"])
+        for row in _read_csv_rows(data_dir / "port_cleaned.csv")
+        if int(row["port_id"]) in wanted
+    }
+    cursor.execute("SELECT station_id, port_code, port_id FROM port WHERE station_id = ANY(%s)",
+                   (sorted({station for station, _code in codes.values()}),))
+    in_db = {(int(station), code): int(port) for station, code, port in cursor.fetchall()}
+    missing = sorted(port for port, key in codes.items() if key not in in_db) + sorted(wanted - set(codes))
+    if missing:
+        raise RuntimeError(f"Thiếu {len(missing)} cổng của catalog trong DB (ví dụ {missing[:3]}); "
+                           "chạy scripts/import_catalog.py trước.")
+    return {port: in_db[key] for port, key in codes.items()}
+
+
+def _read_csv_rows(path: Path) -> list[dict]:
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def history_loaded(cursor) -> bool:
+    cursor.execute(
+        "SELECT EXISTS (SELECT 1 FROM charging_request r JOIN simulation_scenario s USING (scenario_id) "
+        "WHERE s.name = %s)",
+        (SCENARIO_NAME,),
+    )
+    return bool(cursor.fetchone()[0])
 
 
 def _db_config() -> dict:
@@ -459,7 +492,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="Ngày kết thúc (không gồm), mặc định hôm nay theo giờ Việt Nam")
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--dry-run", action="store_true", help="Chỉ in thống kê, không nạp DB")
+    parser.add_argument("--if-missing", action="store_true",
+                        help="Bỏ qua nếu DB đã có lịch sử của kịch bản này")
     args = parser.parse_args(argv)
+    if args.if_missing and not args.dry_run:
+        import psycopg2
+
+        with closing(psycopg2.connect(**_db_config())) as conn, conn.cursor() as cursor:
+            if history_loaded(cursor):
+                print(f"{SCENARIO_NAME}: đã có lịch sử trong DB, bỏ qua.")
+                return 0
     history = generate_history(args.end, args.days, args.seed, holidays_from_env())
     counts = history.config["counts"]
     by_cluster = Counter(row["cluster_id"] for row in history.requests)

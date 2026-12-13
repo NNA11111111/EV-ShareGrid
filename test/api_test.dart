@@ -28,7 +28,24 @@ void main() {
         if (request.url.path == '/api/v1/auth/me') {
           return http.Response.bytes(
             utf8.encode(
-              jsonEncode({'user_id': 3, 'role': 'USER', 'vehicles': []}),
+              jsonEncode({
+                'user_id': 3,
+                'role': 'USER',
+                'vehicles': [
+                  {
+                    'vehicle_id': 1,
+                    'model_id': 1,
+                    'plate_number': '43A-000.01',
+                    'nickname': 'Xe 1',
+                    'is_default': true,
+                    'brand': 'VinFast',
+                    'model_name': 'VF 5 Plus',
+                    'connector_type': 'CCS2',
+                    'battery_kwh': 37.23,
+                    'max_kw': 50,
+                  },
+                ],
+              }),
             ),
             200,
           );

@@ -80,7 +80,24 @@ class _FakeBackend {
       }
       return _json(switch (path) {
         '/api/v1/auth/login' => {'access_token': 'fixture-token'},
-        '/api/v1/auth/me' => {'user_id': 7, 'role': role, 'vehicles': []},
+        '/api/v1/auth/me' => {
+          'user_id': 7,
+          'role': role,
+          'vehicles': [
+            {
+              'vehicle_id': 1,
+              'model_id': 1,
+              'plate_number': '43A-000.01',
+              'nickname': 'Xe 1',
+              'is_default': true,
+              'brand': 'VinFast',
+              'model_name': 'VF 5 Plus',
+              'connector_type': 'CCS2',
+              'battery_kwh': 37.23,
+              'max_kw': 50,
+            },
+          ],
+        },
         '/api/v1/admin/clusters' => {
           'data': [
             {

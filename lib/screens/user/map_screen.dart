@@ -5,6 +5,7 @@ import 'package:latlong2/latlong.dart';
 
 import '../../data/api.dart';
 import '../../data/charging_time.dart';
+import '../../data/location.dart';
 import '../../theme.dart';
 import '../../widgets/api_content.dart';
 import '../../widgets/common.dart';
@@ -41,9 +42,7 @@ bool stationOpenAt(Map<String, dynamic> station, DateTime instant) {
 }
 
 class _MapScreenState extends State<MapScreen> {
-  /// Gốc tính khoảng cách khi chưa có GPS: trung tâm Đà Nẵng.
-  static const _centerLat = 16.0544;
-  static const _centerLng = 108.2022;
+  static const _daNang = LatLng(16.0544, 108.2022);
   static const _radiiKm = [2, 5, 10, 25];
   static const _connectors = ['CCS2', 'Type2', 'CHAdeMO', 'AC_HOME'];
 
@@ -54,14 +53,20 @@ class _MapScreenState extends State<MapScreen> {
   String? _vehicleType;
   String? _connector;
   int? _radiusKm;
+  bool _filtersExpanded = false;
+  LatLng? _userLocation;
+  bool _locating = false;
+  String? _locationError;
   String _query = '';
   Map<String, dynamic>? _selectedStation;
 
   /// Filters go to the server (so `free_ports` counts only the chosen
   /// connector) and are re-applied in [_matches] on the returned rows.
+  LatLng get _origin => _userLocation ?? _daNang;
+
   Future<List<Map<String, dynamic>>> _load() => _api.getStations(
-    lat: _radiusKm == null ? null : _centerLat,
-    lng: _radiusKm == null ? null : _centerLng,
+    lat: _radiusKm == null ? null : _origin.latitude,
+    lng: _radiusKm == null ? null : _origin.longitude,
     radiusKm: (_radiusKm ?? 25).toDouble(),
     connectorType: _connector,
     vehicleType: _vehicleType,
@@ -72,6 +77,22 @@ class _MapScreenState extends State<MapScreen> {
     _selectedStation = null;
     _stations = _load();
   });
+
+  Future<void> _locate() async {
+    setState(() {
+      _locating = true;
+      _locationError = null;
+    });
+    try {
+      final here = await locateUser();
+      if (!mounted) return;
+      _reload(() => _userLocation = here);
+    } on LocationUnavailable catch (error) {
+      if (mounted) setState(() => _locationError = error.message);
+    } finally {
+      if (mounted) setState(() => _locating = false);
+    }
+  }
 
   bool _located(Map<String, dynamic> station) {
     final lat = station['lat'];
@@ -114,15 +135,52 @@ class _MapScreenState extends State<MapScreen> {
   Widget _chipRow(List<Widget> chips) =>
       Wrap(spacing: 6, runSpacing: 6, children: chips);
 
-  Widget _filters() => Column(
+  static const _vehicleLabels = {
+    null: 'Mọi loại xe',
+    'CAR': 'Ô tô',
+    'MOTORBIKE': 'Xe máy',
+  };
+
+  static String _distanceLabel(int? radius) =>
+      radius == null ? 'Mọi khoảng cách' : '≤ $radius km';
+
+  Widget _filterToggle() {
+    final hidden = [_openNow, _activeOnly].where((on) => on).length;
+    return TextButton(
+      key: const ValueKey('filter-toggle'),
+      onPressed: () => setState(() => _filtersExpanded = !_filtersExpanded),
+      child: Text(
+        _filtersExpanded
+            ? 'Thu gọn'
+            : hidden > 0
+            ? 'Xem thêm ($hidden)'
+            : 'Xem thêm',
+      ),
+    );
+  }
+
+  Widget _filters() => _filtersExpanded ? _allFilters() : _collapsedFilters();
+
+  Widget _collapsedFilters() => _chipRow([
+    for (final (key, label) in [
+      ('vehicle', _vehicleLabels[_vehicleType]!),
+      ('connector', _connector ?? 'Mọi đầu nối'),
+      ('distance', _distanceLabel(_radiusKm)),
+    ])
+      _choice(
+        'filter-summary-$key',
+        label,
+        selected: true,
+        onTap: () => setState(() => _filtersExpanded = true),
+      ),
+    _filterToggle(),
+  ]);
+
+  Widget _allFilters() => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       _chipRow([
-        for (final (type, label) in [
-          (null, 'Mọi loại xe'),
-          ('CAR', 'Ô tô'),
-          ('MOTORBIKE', 'Xe máy'),
-        ])
+        for (final MapEntry(key: type, value: label) in _vehicleLabels.entries)
           _choice(
             'filter-vehicle-${type ?? 'ALL'}',
             label,
@@ -145,7 +203,7 @@ class _MapScreenState extends State<MapScreen> {
         for (final radius in [null, ..._radiiKm])
           _choice(
             'filter-distance-${radius ?? 'ALL'}',
-            radius == null ? 'Mọi khoảng cách' : '≤ $radius km',
+            _distanceLabel(radius),
             selected: _radiusKm == radius,
             onTap: () => _reload(() => _radiusKm = radius),
           ),
@@ -164,14 +222,8 @@ class _MapScreenState extends State<MapScreen> {
           selected: _activeOnly,
           onSelected: (value) => setState(() => _activeOnly = value),
         ),
+        _filterToggle(),
       ]),
-      if (_radiusKm != null) ...[
-        const Gap(6),
-        MutedText(
-          'Khoảng cách tính từ trung tâm Đà Nẵng (chưa dùng định vị GPS).',
-          size: 12,
-        ),
-      ],
     ],
   );
 
@@ -196,7 +248,7 @@ class _MapScreenState extends State<MapScreen> {
     tab: UserTab.map,
     showSimulationTag: false,
     children: [
-      MobileHeader(title: 'Bản đồ trạm sạc', onBack: () => context.go('/home')),
+      const MobileHeader(title: 'Bản đồ trạm sạc'),
       TextField(
         decoration: const InputDecoration(
           labelText: 'Tìm trạm theo tên hoặc địa chỉ',
@@ -206,6 +258,15 @@ class _MapScreenState extends State<MapScreen> {
             setState(() => _query = value.trim().toLowerCase()),
       ),
       _filters(),
+      if (_radiusKm != null)
+        MutedText(
+          _userLocation == null
+              ? 'Khoảng cách tính từ trung tâm Đà Nẵng (chưa định vị).'
+              : 'Khoảng cách tính từ vị trí của bạn.',
+          size: 12,
+        ),
+      if (_locationError != null)
+        MutedText(_locationError!, size: 12, color: AppColors.red),
       FutureBuilder<List<Map<String, dynamic>>>(
         future: _stations,
         builder: (context, snapshot) {
@@ -232,6 +293,9 @@ class _MapScreenState extends State<MapScreen> {
             children: [
               OsmStationMap(
                 stations: stations,
+                userLocation: _userLocation,
+                locating: _locating,
+                onLocate: _locate,
                 selectedStation: _selectedStation,
                 onSelectStation: (station) {
                   setState(() => _selectedStation = station);
@@ -270,21 +334,30 @@ class _MapScreenState extends State<MapScreen> {
                       const Gap(8),
                       Row(
                         children: [
-                          _selectedStation!['status'] == 'ACTIVE'
-                              ? Pill.success('Đang hoạt động')
-                              : const Pill('Chưa mở'),
-                          if (_selectedStation!['distance_km'] is num) ...[
-                            const Gap(8),
-                            MutedText(
-                              'Cách ${(_selectedStation!['distance_km'] as num).toStringAsFixed(1)} km',
-                              size: 12,
+                          Expanded(
+                            child: Wrap(
+                              spacing: 8,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                _selectedStation!['status'] == 'ACTIVE'
+                                    ? Pill.success('Đang hoạt động')
+                                    : const Pill('Chưa mở'),
+                                if (_selectedStation!['distance_km'] is num)
+                                  MutedText(
+                                    'Cách ${vnDec((_selectedStation!['distance_km'] as num).toDouble(), 1)} km',
+                                    size: 12,
+                                  ),
+                              ],
                             ),
-                          ],
-                          const Spacer(),
+                          ),
+                          const Gap(8),
                           AppButton(
                             label: 'Xem chi tiết',
                             radius: 999,
                             fontSize: 12,
+                            height: 40,
+                            expand: false,
                             onPressed: () => context.go(
                               '/station/${_selectedStation!['station_id']}',
                             ),
@@ -336,11 +409,17 @@ class OsmStationMap extends StatelessWidget {
     required this.stations,
     required this.selectedStation,
     required this.onSelectStation,
+    this.userLocation,
+    this.locating = false,
+    this.onLocate,
   });
 
   final List<Map<String, dynamic>> stations;
   final Map<String, dynamic>? selectedStation;
   final ValueChanged<Map<String, dynamic>> onSelectStation;
+  final LatLng? userLocation;
+  final bool locating;
+  final VoidCallback? onLocate;
 
   @override
   Widget build(BuildContext context) {
@@ -356,9 +435,10 @@ class OsmStationMap extends StatelessWidget {
         child: Stack(
           children: [
             FlutterMap(
-              options: const MapOptions(
-                initialCenter: LatLng(16.0544, 108.2022),
-                initialZoom: 12.5,
+              key: ValueKey(userLocation),
+              options: MapOptions(
+                initialCenter: userLocation ?? const LatLng(16.0544, 108.2022),
+                initialZoom: userLocation == null ? 12.5 : 14,
                 minZoom: 9.0,
                 maxZoom: 18.0,
               ),
@@ -378,6 +458,7 @@ class OsmStationMap extends StatelessWidget {
                         width: 36,
                         height: 36,
                         child: GestureDetector(
+                          key: ValueKey('station-pin-${station['station_id']}'),
                           onTap: () => onSelectStation(station),
                           child: _MapPin(
                             active: station['status'] == 'ACTIVE',
@@ -387,10 +468,42 @@ class OsmStationMap extends StatelessWidget {
                           ),
                         ),
                       ),
+                    if (userLocation case final here?)
+                      Marker(
+                        key: const ValueKey('user-location-marker'),
+                        point: here,
+                        width: 22,
+                        height: 22,
+                        child: const _UserDot(),
+                      ),
                   ],
                 ),
               ],
             ),
+            if (onLocate != null)
+              Positioned(
+                right: 10,
+                bottom: 10,
+                child: locating
+                    ? const SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: Material(
+                          color: Colors.white,
+                          shape: CircleBorder(),
+                          child: Padding(
+                            padding: EdgeInsets.all(12),
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                        ),
+                      )
+                    : CircleIconButton(
+                        Icons.my_location_rounded,
+                        key: const ValueKey('locate-me'),
+                        tooltip: 'Vị trí của tôi',
+                        onTap: onLocate,
+                      ),
+              ),
             Positioned(
               top: 8,
               left: 10,
@@ -473,4 +586,24 @@ class _MapPin extends StatelessWidget {
       ),
     );
   }
+}
+
+class _UserDot extends StatelessWidget {
+  const _UserDot();
+
+  @override
+  Widget build(BuildContext context) => Container(
+    decoration: BoxDecoration(
+      color: AppColors.blue,
+      shape: BoxShape.circle,
+      border: Border.all(color: Colors.white, width: 3),
+      boxShadow: [
+        BoxShadow(
+          color: AppColors.blue.withValues(alpha: 0.35),
+          blurRadius: 8,
+          spreadRadius: 4,
+        ),
+      ],
+    ),
+  );
 }
