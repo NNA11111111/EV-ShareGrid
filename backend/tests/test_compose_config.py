@@ -102,3 +102,21 @@ def test_ci_runs_the_whole_python_suite_with_postgis_and_a_real_ai_engine():
     assert backend_tests["environment"]["TEST_AI_URL"] == "http://ai-engine:8001"
     assert "ai_engine.main:app" in harness["ai-engine"]["entrypoint"]
     assert "ports" not in harness["ai-engine"]
+
+
+def test_backend_trusts_forwarded_for_only_from_the_nginx_address():
+    import ipaddress
+
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    backend = compose["services"]["backend"]
+    web = compose["services"]["web"]
+    trusted = backend["environment"]["FORWARDED_ALLOW_IPS"]
+    web_ip = web["networks"]["edge"]["ipv4_address"]
+    subnet = compose["networks"]["edge"]["ipam"]["config"][0]["subnet"]
+
+    assert trusted == web_ip == "${WEB_PROXY_IP:-10.231.0.10}"
+    assert list(web["networks"]) == ["edge"]
+    assert "edge" in backend["networks"]
+    assert subnet == "${EDGE_SUBNET:-10.231.0.0/28}"
+    assert ipaddress.ip_address("10.231.0.10") in ipaddress.ip_network("10.231.0.0/28")
+    assert "/" not in trusted and "," not in trusted

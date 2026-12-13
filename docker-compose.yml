@@ -71,8 +71,7 @@ services:
       AUTH_PASSWORD_HASHES_JSON: ${AUTH_PASSWORD_HASHES_JSON:?Set AUTH_PASSWORD_HASHES_JSON in .env}
       # production refuses DEV_AUTH_BYPASS=1 at startup; only ENV=development allows it.
       ENV: ${ENV:-production}
-      # Private Docker ranges: the web (nginx) container reaches backend from the compose network.
-      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.16.0.0/12,192.168.0.0/16,10.0.0.0/8}
+      FORWARDED_ALLOW_IPS: ${WEB_PROXY_IP:-10.231.0.10}
       CORS_ORIGINS:
       CORS_ORIGIN_REGEX:
       BENCHMARK_REPORT_PATH: ${BENCHMARK_REPORT_PATH:-/app/ai_engine/benchmark_real.json}
@@ -83,6 +82,9 @@ services:
         read_only: true
         bind:
           create_host_path: false
+    networks:
+      - default
+      - edge
     depends_on:
       catalog-seed:
         condition: service_completed_successfully
@@ -126,9 +128,18 @@ services:
     restart: unless-stopped
     ports:
       - "80:80"
+    networks:
+      edge:
+        ipv4_address: ${WEB_PROXY_IP:-10.231.0.10}
     depends_on:
       backend:
         condition: service_healthy
+
+networks:
+  edge:
+    ipam:
+      config:
+        - subnet: ${EDGE_SUBNET:-10.231.0.0/28}
 
 volumes:
   pgdata:

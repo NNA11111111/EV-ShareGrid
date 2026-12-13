@@ -197,12 +197,14 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     obscureText: true,
                     decoration: const InputDecoration(
                       labelText: 'Mật khẩu mới',
-                      helperText: 'Tối thiểu 6 ký tự',
+                      helperText: 'Từ 8 đến 128 ký tự',
                       prefixIcon: Icon(Icons.lock_outline),
                     ),
                     validator: (val) {
-                      if (val == null || val.length < 6) {
-                        return 'Mật khẩu mới cần tối thiểu 6 ký tự';
+                      if (val == null ||
+                          val.runes.length < 8 ||
+                          val.runes.length > 128) {
+                        return 'Mật khẩu mới cần từ 8 đến 128 ký tự.';
                       }
                       return null;
                     },

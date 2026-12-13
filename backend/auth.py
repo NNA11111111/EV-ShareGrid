@@ -187,16 +187,24 @@ def check_startup_configuration() -> None:
         logger.warning("DEV_AUTH_BYPASS is enabled (ENV=%s): every request acts as DEV_AUTH_USER_ID", os.getenv("ENV"))
 
 
-def _fetch_active_user_by_id(user_id: int) -> AuthUser | None:
+def _fetch_active_user_by_id(user_id: int) -> tuple[AuthUser, int | None] | None:
     connection = connect()
     try:
         with dict_cursor(connection) as cursor:
             cursor.execute(
-                "SELECT user_id, role, email, full_name FROM app_user WHERE user_id = %s AND status = 'ACTIVE'",
+                """
+                SELECT user_id, role, email, full_name,
+                       floor(extract(epoch FROM password_changed_at))::bigint AS password_changed_epoch
+                FROM app_user WHERE user_id = %s AND status = 'ACTIVE'
+                """,
                 (user_id,),
             )
             row = cursor.fetchone()
-            return AuthUser(int(row["user_id"]), row["role"], row["email"], row["full_name"]) if row else None
+            if not row:
+                return None
+            changed = row.get("password_changed_epoch")
+            user = AuthUser(int(row["user_id"]), row["role"], row["email"], row["full_name"])
+            return user, None if changed is None else int(changed)
     finally:
         connection.close()
 
@@ -209,12 +217,12 @@ def get_current_user(request: Request) -> AuthUser:
         except ValueError as exc:
             raise api_error(503, "AUTH_MISCONFIGURED", "Cấu hình DEV_AUTH_USER_ID phải là số nguyên.") from exc
         try:
-            user = _fetch_active_user_by_id(user_id)
+            found = _fetch_active_user_by_id(user_id)
         except Exception as exc:
             raise api_error(503, "AUTH_STORE_UNAVAILABLE", "Không truy cập được dữ liệu tài khoản. Vui lòng thử lại sau.") from exc
-        if user is None:
+        if found is None:
             raise api_error(401, "AUTH_INVALID", "Tài khoản phát triển không còn hoạt động.")
-        return user
+        return found[0]
 
     authorization = request.headers.get("Authorization", "")
     scheme, _, token = authorization.partition(" ")
@@ -227,11 +235,14 @@ def get_current_user(request: Request) -> AuthUser:
     except ValueError as exc:
         raise api_error(401, "AUTH_INVALID", "Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.") from exc
     try:
-        user = _fetch_active_user_by_id(claims["sub"])
+        found = _fetch_active_user_by_id(claims["sub"])
     except Exception as exc:
         raise api_error(503, "AUTH_STORE_UNAVAILABLE", "Không truy cập được dữ liệu tài khoản. Vui lòng thử lại sau.") from exc
-    if user is None or user.role != claims["role"]:
+    if found is None or found[0].role != claims["role"]:
         raise api_error(401, "AUTH_INVALID", "Tài khoản đã bị khóa hoặc vai trò đã thay đổi. Vui lòng đăng nhập lại.")
+    user, password_changed_epoch = found
+    if password_changed_epoch is not None and int(claims["iat"]) < password_changed_epoch:
+        raise api_error(401, "AUTH_INVALID", "Mật khẩu đã được đổi. Vui lòng đăng nhập lại.")
     return user
 
 
