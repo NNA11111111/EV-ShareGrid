@@ -9,7 +9,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import AwareDatetime, BaseModel, Field, field_validator, model_validator
 
-from backend import audit, host_report, tariff_book
+from backend import audit, host_report, schedule_scope, tariff_book
 from backend.clock import SLOT, vn_iso
 from backend.errors import api_error
 from backend.jobs import enqueue_optimization, queued_fields
@@ -374,13 +374,15 @@ def get_host_station_schedule(
             if cursor.fetchone() is None:
                 raise api_error(404, "STATION_NOT_FOUND", "Không tìm thấy trạm sạc.")
             cursor.execute(
-                """
-                SELECT sc.schedule_id, sc.request_id, sc.port_id, sc.slot_start,
-                       sc.power_kw, sc.version
+                f"""
+                SELECT sc.schedule_id, sc.request_id, sc.port_id, p.port_code, sc.slot_start,
+                       sc.power_kw, sc.version, cr.status AS request_status
                 FROM schedule sc
                 JOIN port p ON p.port_id = sc.port_id
+                JOIN charging_request cr ON cr.request_id = sc.request_id
                 WHERE p.station_id = %s AND sc.is_active = TRUE
-                ORDER BY sc.slot_start, sc.port_id, sc.request_id
+                  AND {schedule_scope.effective_slot("sc", "cr")}
+                ORDER BY sc.slot_start, p.port_code, sc.request_id
                 """,
                 (station_id,),
             )
@@ -389,7 +391,9 @@ def get_host_station_schedule(
                 {
                     "schedule_id": int(row["schedule_id"]),
                     "request_id": int(row["request_id"]),
+                    "request_status": row.get("request_status"),
                     "port_id": int(row["port_id"]),
+                    "port_code": row.get("port_code"),
                     "slot_start": row["slot_start"].isoformat(),
                     "slot_end": (row["slot_start"] + SLOT).isoformat(),
                     "power_kw": float(row["power_kw"]),

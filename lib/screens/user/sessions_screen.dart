@@ -134,7 +134,7 @@ class _SessionsScreenState extends State<SessionsScreen> {
     );
   }
 
-  Future<void> _reportLate(int id) async {
+  Future<void> _reportLate(int id, {num? committedKwh}) async {
     final minutes = await showDialog<int>(
       context: context,
       builder: (context) => SimpleDialog(
@@ -147,6 +147,16 @@ class _SessionsScreenState extends State<SessionsScreen> {
               'tối ưu lại.',
             ),
           ),
+          if (committedKwh != null)
+            Padding(
+              key: const ValueKey('late-commitment-warning'),
+              padding: const EdgeInsets.fromLTRB(24, 0, 24, 8),
+              child: Text(
+                'Lịch này đang được cam kết cấp ${vnDec(committedKwh, (committedKwh * 10) % 1 == 0 ? 1 : 2)} kWh. '
+                'Báo đến trễ sẽ bỏ cam kết đó; lịch mới có thể cấp ít điện hơn.',
+                style: const TextStyle(color: AppColors.red),
+              ),
+            ),
           for (final value in const [15, 30, 45, 60])
             SimpleDialogOption(
               onPressed: () => Navigator.pop(context, value),
@@ -528,7 +538,12 @@ class _SessionsScreenState extends State<SessionsScreen> {
               Align(
                 alignment: Alignment.centerLeft,
                 child: TextButton.icon(
-                  onPressed: busy ? null : () => _reportLate(id),
+                  onPressed: busy
+                      ? null
+                      : () => _reportLate(
+                          id,
+                          committedKwh: row['committed_kwh'] as num?,
+                        ),
                   icon: const Icon(Icons.schedule_outlined, size: 16),
                   label: const Text('Báo đến trễ'),
                 ),
