@@ -611,10 +611,20 @@ class ApiClient extends ChangeNotifier {
   Future<Map<String, dynamic>> changePassword({
     required String currentPassword,
     required String newPassword,
-  }) => postJson(
-    '/api/v1/auth/change-password',
-    body: {'current_password': currentPassword, 'new_password': newPassword},
-  );
+  }) async {
+    final version = _sessionVersion;
+    final result = await postJson(
+      '/api/v1/auth/change-password',
+      body: {'current_password': currentPassword, 'new_password': newPassword},
+    );
+    final token = result['access_token'];
+    if (version == _sessionVersion && token is String && token.isNotEmpty) {
+      _accessToken = token;
+      final prefs = await SharedPreferences.getInstance();
+      if (version == _sessionVersion) await prefs.setString(_tokenKey, token);
+    }
+    return result;
+  }
 
   Future<List<Map<String, dynamic>>> getTariffs({int? clusterId}) => _getRows(
     clusterId == null

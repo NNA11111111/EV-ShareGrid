@@ -10,6 +10,7 @@ CREATE TABLE app_user (
     phone VARCHAR(20),
     google_id VARCHAR(100),
     password_hash TEXT,
+    password_changed_at TIMESTAMPTZ,
     reliability_score NUMERIC(5,2) DEFAULT 95.00,
     status VARCHAR(20) DEFAULT 'ACTIVE',
     created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP

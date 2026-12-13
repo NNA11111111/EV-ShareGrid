@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import os
 import math
 from collections import OrderedDict
 from threading import Lock
-from time import monotonic
+from time import monotonic, time
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -30,6 +29,12 @@ from backend.db import connect, dict_cursor
 from backend.errors import api_error
 
 
+PASSWORD_MIN_LENGTH = 8
+PASSWORD_MAX_LENGTH = 128
+PASSWORD_POLICY_MESSAGE = f"Mật khẩu cần từ {PASSWORD_MIN_LENGTH} đến {PASSWORD_MAX_LENGTH} ký tự."
+NEW_PASSWORD_POLICY_MESSAGE = f"Mật khẩu mới cần từ {PASSWORD_MIN_LENGTH} đến {PASSWORD_MAX_LENGTH} ký tự."
+
+
 class AuthRoute(APIRoute):
     """Omit submitted credentials from validation responses, including malformed bodies."""
 
@@ -47,7 +52,7 @@ class AuthRoute(APIRoute):
                 if request.url.path.endswith("/register"):
                     messages = {
                         "email": "Địa chỉ email không hợp lệ (tối đa 100 ký tự).",
-                        "password": "Mật khẩu cần từ 8 đến 128 ký tự.",
+                        "password": PASSWORD_POLICY_MESSAGE,
                         "full_name": "Họ tên cần từ 1 đến 100 ký tự.",
                         "phone": "Số điện thoại tối đa 20 ký tự.",
                     }
@@ -56,7 +61,7 @@ class AuthRoute(APIRoute):
                 elif request.url.path.endswith("/change-password"):
                     messages = {
                         "current_password": "Vui lòng nhập mật khẩu hiện tại.",
-                        "new_password": "Mật khẩu mới cần từ 6 đến 128 ký tự.",
+                        "new_password": NEW_PASSWORD_POLICY_MESSAGE,
                     }
                     for error in errors:
                         error["msg"] = messages.get(error["loc"][-1], "Thông tin mật khẩu không hợp lệ.")
@@ -107,11 +112,9 @@ class FixedWindowLimiter:
             self._buckets.clear()
 
 
-# The client address is the real one only when uvicorn runs with --proxy-headers behind nginx
-# (backend/Dockerfile, nginx/default.conf); otherwise every user would share nginx's IP.
-LOGIN_PER_ACCOUNT = FixedWindowLimiter(20)   # per (email, IP): guessing one account's password
-LOGIN_PER_IP = FixedWindowLimiter(100)       # per IP: spraying many accounts from one client
-REGISTER_PER_IP = FixedWindowLimiter(20)
+LOGIN_PER_ACCOUNT = FixedWindowLimiter(20)
+LOGIN_PER_IP = FixedWindowLimiter(1000)
+REGISTER_PER_IP = FixedWindowLimiter(200)
 
 
 def reset_rate_limits() -> None:
@@ -143,7 +146,7 @@ class LoginRequest(BaseModel):
 class RegisterRequest(BaseModel):
     full_name: str = Field(min_length=1, max_length=100)
     email: str = Field(min_length=3, max_length=100)
-    password: str = Field(min_length=8, max_length=128, repr=False)
+    password: str = Field(min_length=PASSWORD_MIN_LENGTH, max_length=PASSWORD_MAX_LENGTH, repr=False)
     phone: str | None = Field(default=None, max_length=20)
 
     @field_validator("email", "full_name", "phone", mode="before")
@@ -175,8 +178,8 @@ class UpdateProfileRequest(BaseModel):
 
 
 class ChangePasswordRequest(BaseModel):
-    current_password: str = Field(min_length=1, max_length=128)
-    new_password: str = Field(min_length=6, max_length=128)
+    current_password: str = Field(min_length=1, max_length=PASSWORD_MAX_LENGTH)
+    new_password: str = Field(min_length=PASSWORD_MIN_LENGTH, max_length=PASSWORD_MAX_LENGTH, repr=False)
 
 
 @router.post("/login")
@@ -222,14 +225,14 @@ def login(body: LoginRequest, request: Request):
     finally:
         if connection is not None:
             connection.close()
-    LOGIN_PER_ACCOUNT.forget(account_key)  # only consecutive failures count towards the lock
+    LOGIN_PER_ACCOUNT.forget(account_key)
     return session_response(row)
 
 
-def session_response(row):
+def session_response(row, *, now: int | None = None):
     user = AuthUser(int(row["user_id"]), row["role"], row["email"], row["full_name"])
     try:
-        access_token, expires_in = create_access_token(user)
+        access_token, expires_in = create_access_token(user, now=now)
     except AuthConfigurationError as exc:
         raise api_error(503, "AUTH_MISCONFIGURED", "Máy chủ chưa cấu hình xác thực đúng.", {"reason": str(exc)}) from exc
     return {
@@ -398,22 +401,22 @@ def change_password(
         connection = connect()
         with connection, dict_cursor(connection) as cursor:
             cursor.execute(
-                "SELECT password_hash FROM app_user WHERE user_id = %s",
+                "SELECT user_id, role, email, full_name, password_hash FROM app_user WHERE user_id = %s",
                 (user.user_id,),
             )
             row = cursor.fetchone()
             if not row:
                 raise api_error(404, "USER_NOT_FOUND", "Không tìm thấy tài khoản người dùng.")
 
-            # Only the stored hash counts: an environment seed must not revive an old password.
             current_hash = row.get("password_hash")
             if not current_hash or not verify_password(body.current_password, current_hash):
                 raise api_error(400, "WRONG_PASSWORD", "Mật khẩu hiện tại không chính xác.")
 
             new_hash = hash_password(body.new_password)
+            changed_at = int(time())
             cursor.execute(
-                "UPDATE app_user SET password_hash = %s WHERE user_id = %s",
-                (new_hash, user.user_id),
+                "UPDATE app_user SET password_hash = %s, password_changed_at = to_timestamp(%s) WHERE user_id = %s",
+                (new_hash, changed_at, user.user_id),
             )
     except HTTPException:
         raise
@@ -423,4 +426,4 @@ def change_password(
         if connection is not None:
             connection.close()
 
-    return {"message": "Đổi mật khẩu thành công."}
+    return {"message": "Đổi mật khẩu thành công.", **session_response(row, now=changed_at)}

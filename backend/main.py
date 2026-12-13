@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from backend.auth import check_startup_configuration
+from backend.auth import check_startup_configuration, is_production
 from backend.routes.auth import router as auth_router
 from backend.routes.admin import router as admin_router
 from backend.routes.admin_monitoring import router as admin_monitoring_router
@@ -35,7 +35,15 @@ async def lifespan(_app: FastAPI):
     notification_stream.HUB.stop()  # đóng kết nối LISTEN của SSE
 
 
-app = FastAPI(title="EV ShareGrid Backend API", version="1.0.0", lifespan=lifespan)
+_docs_enabled = not is_production()
+app = FastAPI(
+    title="EV ShareGrid Backend API",
+    version="1.0.0",
+    lifespan=lifespan,
+    docs_url="/docs" if _docs_enabled else None,
+    redoc_url="/redoc" if _docs_enabled else None,
+    openapi_url="/openapi.json" if _docs_enabled else None,
+)
 
 cors_origins = [
     origin.strip()
