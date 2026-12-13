@@ -24,7 +24,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from backend import tariff_book
+from backend import schedule_scope, tariff_book
 from backend.money import dec, money
 from backend.clock import SLOT, VN_TZ, vn_iso
 
@@ -152,10 +152,12 @@ def _costs(cursor: Any, cluster_id: int, done: list[dict[str, Any]]) -> dict[str
 
 def _peak(cursor: Any, station: dict[str, Any], start: datetime, end: datetime) -> dict[str, Any]:
     cursor.execute(
-        """
+        f"""
         SELECT sc.slot_start, SUM(sc.power_kw) AS kw
         FROM schedule sc JOIN port p ON p.port_id = sc.port_id
+        JOIN charging_request cr ON cr.request_id = sc.request_id
         WHERE p.station_id = %s AND sc.is_active AND sc.slot_start >= %s AND sc.slot_start < %s
+          AND {schedule_scope.effective_slot("sc", "cr")}
         GROUP BY sc.slot_start
         ORDER BY sc.slot_start
         """,

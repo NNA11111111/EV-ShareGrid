@@ -22,7 +22,7 @@ try:
     from backend.ai_contract import check_booking_feasibility, optimization_horizon, snapshot_soc_pct
     from backend.booking_validation import check_booking
     from backend.jobs import enqueue_optimization, job_for_request
-    from backend import walkin
+    from backend import schedule_scope, walkin
 except ModuleNotFoundError:  # Support `python backend/main.py` as well as package imports.
     from auth import AuthUser, require_roles
     from db import connect, dict_cursor
@@ -34,6 +34,7 @@ except ModuleNotFoundError:  # Support `python backend/main.py` as well as packa
     from ai_contract import check_booking_feasibility, optimization_horizon, snapshot_soc_pct
     from booking_validation import check_booking
     from jobs import enqueue_optimization, job_for_request
+    import schedule_scope
     import walkin
 
 router = APIRouter(prefix="/api/v1", tags=["User Requests & Stations"])
@@ -178,7 +179,9 @@ _PORT_SUMMARY = """
                      AND (%(connector)s IS NULL OR p.connector_type = %(connector)s)
                      AND NOT EXISTS (
                          SELECT 1 FROM schedule sc
+                         JOIN charging_request busy ON busy.request_id = sc.request_id
                          WHERE sc.port_id = p.port_id AND sc.is_active AND sc.slot_start = %(slot)s
+                           AND busy.status IN ('PENDING', 'SCHEDULED', 'CONFIRMED', 'CHARGING')
                      )
                ) AS free_ports,
                COALESCE(
@@ -728,7 +731,8 @@ def get_my_requests(
             cursor.execute(
                 """
                 SELECT r.request_id, r.station_id, s.name AS station_name, r.vehicle_id,
-                       r.arrival_time, r.departure_time, r.status, r.created_at
+                       r.arrival_time, r.departure_time, r.status, r.created_at,
+                       r.committed_kwh, r.commit_until
                 FROM charging_request r
                 LEFT JOIN charging_station s ON s.station_id = r.station_id
                 WHERE r.user_id = %s
@@ -809,7 +813,6 @@ def get_request_schedule(
     request_id: int,
     user: AuthUser = Depends(require_roles("USER")),
 ):
-    """Return the request's active 15-minute Gantt slots."""
     try:
         connection = connect()
     except Exception as exc:
@@ -823,15 +826,10 @@ def get_request_schedule(
                        cr.arrival_time, cr.departure_time, cr.max_kw_snapshot,
                        cr.station_id, cr.vehicle_id, cr.committed_kwh, cr.commit_until, cr.hourly_rounding,
                        COALESCE(cr.cluster_id, st.cluster_id) AS cluster_id,
-                       sc.port_id, sc.slot_start, sc.power_kw, sc.version, sc.unit_price_vnd,
-                       p.max_power_kw AS port_max_kw, p.port_code,
                        solver.solver_status, solver.algorithm, solver.solve_ms,
                        solver.explanation, solver.expected_soc, solver.estimated_cost_vnd
                 FROM charging_request cr
                 LEFT JOIN charging_station st ON st.station_id = cr.station_id
-                LEFT JOIN schedule sc
-                  ON sc.request_id = cr.request_id AND sc.is_active = TRUE
-                LEFT JOIN port p ON p.port_id = sc.port_id
                 LEFT JOIN LATERAL (
                     SELECT run.status AS solver_status, run.algorithm, run.solve_ms,
                            rr.explanation, rr.expected_soc, rr.estimated_cost_vnd
@@ -842,84 +840,178 @@ def get_request_schedule(
                     LIMIT 1
                 ) solver ON TRUE
                 WHERE cr.request_id = %s AND cr.user_id = %s
-                ORDER BY sc.slot_start, sc.schedule_id
                 """,
                 (request_id, user.user_id),
             )
-            rows = cursor.fetchall()
-            if not rows:
+            first = cursor.fetchone()
+            if first is None:
                 raise api_error(404, "REQUEST_NOT_FOUND", "Không tìm thấy yêu cầu sạc.")
-            first = rows[0]
-            slot_rows = [row for row in rows if row["slot_start"] is not None]
-            energy_needed = float(first.get("energy_needed_kwh") or 0.0)
-            shortfall = float(first.get("shortfall_kwh") or 0.0)
-            try:
-                pricing = _price_schedule(cursor, first, slot_rows, energy_needed - shortfall)
-            except tariff_book.TariffUnavailableError as exc:
-                raise api_error(409, "TARIFF_UNAVAILABLE", str(exc), request_id=request_id) from exc
-            slots, total_slot_cost, reference_cost = pricing
-
-            if energy_needed > 0:
-                fulfillment_pct = max(0.0, min(100.0, (energy_needed - shortfall) / energy_needed * 100.0))
-            else:
-                fulfillment_pct = 100.0
-
-            expected_soc = None
-            if first.get("expected_soc") is not None:
-                expected_soc = float(first["expected_soc"])
-            elif first.get("soc_target") is not None:
-                soc_now = float(first.get("soc_now") or 0.0)
-                soc_target = float(first["soc_target"])
-                battery_kwh = float(first.get("battery_kwh_snapshot") or 0.0)
-                if shortfall <= 0:
-                    expected_soc = soc_target
-                elif battery_kwh > 0:
-                    delivered = max(0.0, energy_needed - shortfall)
-                    expected_soc = snapshot_soc_pct(soc_now, delivered, battery_kwh, first.get("eta"))
-
-            estimated_cost = money(total_slot_cost)
-            if estimated_cost == 0 and first.get("estimated_cost_vnd") is not None:
-                estimated_cost = money(first["estimated_cost_vnd"])
-            estimated_cost_vnd = float(estimated_cost)
-            reference_cost_vnd = to_json(reference_cost)
-            savings_vnd = None if reference_cost is None else float(reference_cost - estimated_cost)
-            summary = {
-                "estimated_cost_vnd": estimated_cost_vnd,
-                "reference_cost_vnd": reference_cost_vnd,
-                "savings_vnd": savings_vnd,
-                "fulfillment_pct": round(fulfillment_pct, 1),
-                "expected_soc": round(expected_soc, 1) if expected_soc is not None else None,
-                "energy_needed_kwh": energy_needed,
-                "shortfall_kwh": shortfall,
-            }
-
-            response = {
-                "request_id": int(first["request_id"]),
-                "status": first["status"],
-                "cluster_id": int(first["cluster_id"]) if first.get("cluster_id") is not None else None,
-                "station_id": first.get("station_id"),
-                "vehicle_id": first.get("vehicle_id"),
-                "arrival_time": vn_iso(first.get("arrival_time")),
-                "departure_time": vn_iso(first.get("departure_time")),
-                "soc_now": _float_or_none(first.get("soc_now")),
-                "soc_target": _float_or_none(first.get("soc_target")),
-                "slot_minutes": 15,
-                "energy_needed_kwh": energy_needed,
-                "shortfall_kwh": shortfall,
-                "estimated_cost_vnd": estimated_cost_vnd,
-                "reference_cost_vnd": reference_cost_vnd,
-                "savings_vnd": savings_vnd,
-                "fulfillment_pct": round(fulfillment_pct, 1),
-                "expected_soc": round(expected_soc, 1) if expected_soc is not None else None,
-                "summary": summary,
-                "slots": slots,
-                # Cam kết khi xác nhận (EV-N06): null khi chưa xác nhận.
-                **commitment.fields(first.get("committed_kwh"), first.get("commit_until")),
-                "hourly_rounding": bool(first.get("hourly_rounding") or False),
-            }
-            for field in ("solver_status", "algorithm", "solve_ms", "explanation"):
-                if first.get(field) is not None:
-                    response[field] = first[field]
-            return response
+            status = str(first["status"])
+            if not schedule_scope.schedule_active(status):
+                return _released_schedule(first)
+            cursor.execute(
+                f"""
+                SELECT sc.port_id, sc.slot_start, sc.power_kw, sc.version, sc.unit_price_vnd,
+                       p.max_power_kw AS port_max_kw, p.port_code
+                FROM schedule sc
+                JOIN charging_request cr ON cr.request_id = sc.request_id
+                LEFT JOIN port p ON p.port_id = sc.port_id
+                WHERE sc.request_id = %s AND sc.is_active = TRUE
+                  AND {schedule_scope.effective_slot("sc", "cr")}
+                ORDER BY sc.slot_start, sc.schedule_id
+                """,
+                (request_id,),
+            )
+            slot_rows = cursor.fetchall()
+            if status == "DONE":
+                return _done_schedule(cursor, first, slot_rows)
+            return _planned_schedule(cursor, first, slot_rows)
     finally:
         connection.close()
+
+
+def _request_fields(first) -> dict:
+    return {
+        "request_id": int(first["request_id"]),
+        "status": first["status"],
+        "cluster_id": int(first["cluster_id"]) if first.get("cluster_id") is not None else None,
+        "station_id": first.get("station_id"),
+        "vehicle_id": first.get("vehicle_id"),
+        "arrival_time": vn_iso(first.get("arrival_time")),
+        "departure_time": vn_iso(first.get("departure_time")),
+        "soc_now": _float_or_none(first.get("soc_now")),
+        "soc_target": _float_or_none(first.get("soc_target")),
+        "slot_minutes": 15,
+        "energy_needed_kwh": float(first.get("energy_needed_kwh") or 0.0),
+        **commitment.fields(first.get("committed_kwh"), first.get("commit_until")),
+        "hourly_rounding": bool(first.get("hourly_rounding") or False),
+    }
+
+
+def _figures(response: dict, summary: dict) -> dict:
+    response.update(summary)
+    response["summary"] = {**summary, "energy_needed_kwh": response["energy_needed_kwh"]}
+    return response
+
+
+def _fulfillment(energy_needed: float, shortfall: float) -> float:
+    if energy_needed <= 0:
+        return 100.0
+    return round(max(0.0, min(100.0, (energy_needed - shortfall) / energy_needed * 100.0)), 1)
+
+
+def _released_schedule(first) -> dict:
+    response = _request_fields(first)
+    response.update({"schedule_active": False, "figures_source": None, "slots": []})
+    return _figures(response, {
+        "estimated_cost_vnd": None,
+        "reference_cost_vnd": None,
+        "savings_vnd": None,
+        "fulfillment_pct": None,
+        "expected_soc": None,
+        "shortfall_kwh": None,
+    })
+
+
+def _priced(cursor, first, slot_rows, delivered_kwh):
+    try:
+        return _price_schedule(cursor, first, slot_rows, delivered_kwh)
+    except tariff_book.TariffUnavailableError as exc:
+        raise api_error(409, "TARIFF_UNAVAILABLE", str(exc), request_id=int(first["request_id"])) from exc
+
+
+def _done_schedule(cursor, first, slot_rows) -> dict:
+    cursor.execute(
+        """
+        SELECT COUNT(*) AS sessions,
+               COALESCE(SUM(energy_kwh), 0) AS energy_kwh,
+               COALESCE(SUM(cost_energy_vnd), 0) AS cost_vnd,
+               BOOL_OR(is_simulated) AS is_simulated,
+               MIN(start_time) AS start_time,
+               MAX(end_time) AS end_time,
+               (ARRAY_AGG(soc_end ORDER BY end_time DESC NULLS LAST, session_id DESC))[1] AS soc_end,
+               (ARRAY_AGG(stop_reason ORDER BY end_time DESC NULLS LAST, session_id DESC))[1] AS stop_reason
+        FROM charging_session WHERE request_id = %s
+        """,
+        (int(first["request_id"]),),
+    )
+    session = cursor.fetchone()
+    energy_needed = float(first.get("energy_needed_kwh") or 0.0)
+    response = _request_fields(first)
+    response.update({"schedule_active": False, "figures_source": "SESSION"})
+    if not session or int(session["sessions"]) == 0:
+        response["slots"] = []
+        response["actual"] = None
+        return _figures(response, {
+            "estimated_cost_vnd": None,
+            "reference_cost_vnd": None,
+            "savings_vnd": None,
+            "fulfillment_pct": None,
+            "expected_soc": None,
+            "shortfall_kwh": _float_or_none(first.get("shortfall_kwh")),
+        })
+    delivered = float(session["energy_kwh"])
+    cost = money(session["cost_vnd"])
+    slots, _plan_cost, reference_cost = _priced(cursor, first, slot_rows, delivered)
+    shortfall = max(0.0, energy_needed - delivered)
+    response["slots"] = slots
+    response["actual"] = {
+        "sessions": int(session["sessions"]),
+        "energy_delivered_kwh": round(delivered, 4),
+        "soc_end": _float_or_none(session["soc_end"]),
+        "cost_energy_vnd": float(cost),
+        "start_time": vn_iso(session["start_time"]),
+        "end_time": vn_iso(session["end_time"]),
+        "stop_reason": session["stop_reason"],
+        "is_simulated": bool(session["is_simulated"]),
+    }
+    if first.get("solver_status") is not None:
+        response["solver_status"] = first["solver_status"]
+        response["algorithm"] = first.get("algorithm")
+    return _figures(response, {
+        "estimated_cost_vnd": None,
+        "actual_cost_vnd": float(cost),
+        "reference_cost_vnd": to_json(reference_cost),
+        "savings_vnd": None if reference_cost is None else float(reference_cost - cost),
+        "fulfillment_pct": _fulfillment(energy_needed, shortfall),
+        "expected_soc": None,
+        "soc_end": _float_or_none(session["soc_end"]),
+        "energy_delivered_kwh": round(delivered, 4),
+        "shortfall_kwh": round(shortfall, 4),
+    })
+
+
+def _planned_schedule(cursor, first, slot_rows) -> dict:
+    energy_needed = float(first.get("energy_needed_kwh") or 0.0)
+    shortfall = float(first.get("shortfall_kwh") or 0.0)
+    slots, total_slot_cost, reference_cost = _priced(cursor, first, slot_rows, energy_needed - shortfall)
+
+    expected_soc = None
+    if first.get("expected_soc") is not None:
+        expected_soc = float(first["expected_soc"])
+    elif first.get("soc_target") is not None:
+        soc_now = float(first.get("soc_now") or 0.0)
+        soc_target = float(first["soc_target"])
+        battery_kwh = float(first.get("battery_kwh_snapshot") or 0.0)
+        if shortfall <= 0:
+            expected_soc = soc_target
+        elif battery_kwh > 0:
+            delivered = max(0.0, energy_needed - shortfall)
+            expected_soc = snapshot_soc_pct(soc_now, delivered, battery_kwh, first.get("eta"))
+
+    estimated_cost = money(total_slot_cost)
+    if not slots and first.get("estimated_cost_vnd") is not None:
+        estimated_cost = money(first["estimated_cost_vnd"])
+    response = _request_fields(first)
+    response.update({"schedule_active": True, "figures_source": "SCHEDULE", "slots": slots})
+    for field in ("solver_status", "algorithm", "solve_ms", "explanation"):
+        if first.get(field) is not None:
+            response[field] = first[field]
+    return _figures(response, {
+        "estimated_cost_vnd": float(estimated_cost),
+        "reference_cost_vnd": to_json(reference_cost),
+        "savings_vnd": None if reference_cost is None else float(reference_cost - estimated_cost),
+        "fulfillment_pct": _fulfillment(energy_needed, shortfall),
+        "expected_soc": round(expected_soc, 1) if expected_soc is not None else None,
+        "shortfall_kwh": shortfall,
+    })

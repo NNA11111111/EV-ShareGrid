@@ -128,7 +128,7 @@ def test_confirm_checks_owner_and_status(monkeypatch):
     assert connection.closed
 
 
-def test_cancel_deactivates_future_schedule_and_reoptimizes(monkeypatch):
+def test_cancel_deactivates_current_and_future_schedule_and_reoptimizes(monkeypatch):
     connection = setup(monkeypatch)
     calls = []
     record_enqueue(monkeypatch, calls)
@@ -141,7 +141,10 @@ def test_cancel_deactivates_future_schedule_and_reoptimizes(monkeypatch):
     assert response.json()["job_id"] == 41
     assert response.json()["reoptimize"]["status"] == "QUEUED"
     assert calls == [(7, "USER_CANCEL", [31])]
-    assert any("slot_start >= CURRENT_TIMESTAMP" in sql for sql, _ in connection.fake_cursor.executed)
+    assert any(
+        "slot_start + INTERVAL '15 minutes' > CURRENT_TIMESTAMP" in sql
+        for sql, _ in connection.fake_cursor.executed
+    )
 
 
 def test_late_checkin_creates_in_progress_session_and_reoptimizes(monkeypatch):

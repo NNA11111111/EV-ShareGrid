@@ -176,13 +176,7 @@ def _overlap_hours(slot_start: datetime, lower: datetime, upper: datetime) -> De
 def scheduled_delivery(
     cursor: Any, request: Mapping[str, Any], since: datetime, until: datetime,
 ) -> tuple[Decimal, Decimal]:
-    """(kWh, tiền điện VND) theo lịch active của request trong ``[floor_slot(since), until)``.
-
-    Phiên bắt đầu giữa slot vẫn tính cả slot đó (lịch đã cấp nguyên slot cho xe). Đơn giá:
-    ``schedule.unit_price_vnd`` đã chốt, dòng cũ NULL → biểu giá của cụm tại slot.
-    """
-    lower = floor_slot(since)
-    if until <= lower:
+    if until <= since:
         return Decimal(0), Decimal(0)
     rows = _all(
         cursor,
@@ -192,16 +186,16 @@ def scheduled_delivery(
           AND slot_start + INTERVAL '15 minutes' > %s
         ORDER BY slot_start
         """,
-        (request["request_id"], until, lower),
+        (request["request_id"], until, since),
     )
     timeline = None
     energy = cost = Decimal(0)
     for row in rows:
-        kwh = Decimal(row["power_kw"]) * _overlap_hours(row["slot_start"], lower, until)
+        kwh = Decimal(row["power_kw"]) * _overlap_hours(row["slot_start"], since, until)
         price = row["unit_price_vnd"]
         if price is None:
             if timeline is None:
-                timeline = tariff_book.timeline(cursor, request["cluster_id"], lower, until + SLOT)
+                timeline = tariff_book.timeline(cursor, request["cluster_id"], floor_slot(since), until + SLOT)
             price = tariff_book.find(timeline, row["slot_start"]).price_vnd_kwh
         energy += kwh
         cost += kwh * Decimal(price)
