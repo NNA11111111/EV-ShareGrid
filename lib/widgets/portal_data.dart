@@ -185,6 +185,26 @@ Future<Map<String, String>?> askPortalFields(
   },
 );
 
+class HostStationMemory {
+  static int? stationId;
+
+  static PortalRow? pick(List<PortalRow> stations, int? requested) {
+    if (stations.isEmpty) return null;
+    PortalRow? byId(int? id) => id == null
+        ? null
+        : stations
+              .where((row) => (row['station_id'] as num?)?.toInt() == id)
+              .firstOrNull;
+    final station = requested != null
+        ? byId(requested)
+        : byId(stationId) ?? stations.first;
+    if (station != null) {
+      stationId = (station['station_id'] as num).toInt();
+    }
+    return station;
+  }
+}
+
 class PortalStationPicker extends StatelessWidget {
   const PortalStationPicker({
     super.key,
@@ -197,24 +217,29 @@ class PortalStationPicker extends StatelessWidget {
   final int stationId;
   final ValueChanged<int> onChanged;
 
+  static String _label(PortalRow station) =>
+      '#${station['station_id']} · ${station['name']}';
+
   @override
-  Widget build(BuildContext context) => DropdownButtonFormField<int>(
+  Widget build(BuildContext context) => DropdownMenu<int>(
     key: ValueKey(stationId),
-    initialValue: stationId,
-    isExpanded: true,
-    decoration: const InputDecoration(labelText: 'Trạm'),
-    items: [
+    initialSelection: stationId,
+    expandedInsets: EdgeInsets.zero,
+    enableFilter: true,
+    requestFocusOnTap: true,
+    menuHeight: 360,
+    label: const Text('Trạm (gõ tên để tìm)'),
+    dropdownMenuEntries: [
       for (final station in stations)
-        DropdownMenuItem(
+        DropdownMenuEntry(
           value: (station['station_id'] as num).toInt(),
-          child: Text(
-            '#${station['station_id']} · ${station['name']}',
-            overflow: TextOverflow.ellipsis,
-          ),
+          label: _label(station),
         ),
     ],
-    onChanged: (id) {
-      if (id != null) onChanged(id);
+    onSelected: (id) {
+      if (id == null) return;
+      HostStationMemory.stationId = id;
+      onChanged(id);
     },
   );
 }

@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
+import 'package:latlong2/latlong.dart';
 
 import '../../data/api.dart';
 import '../../widgets/api_content.dart';
+import '../../widgets/location_picker.dart';
 import '../../widgets/common.dart';
 import '../../widgets/portal_data.dart';
 import '../../widgets/source_badge.dart';
@@ -20,6 +22,58 @@ class HostStationsScreen extends StatefulWidget {
 
 class _HostStationsScreenState extends PortalRowsState<HostStationsScreen> {
   ApiClient get _api => widget.client ?? apiClient;
+  final _search = TextEditingController();
+  String _filter = 'ALL';
+
+  static const _filters = [
+    ('ALL', 'Tất cả'),
+    ('ACTIVE', 'Đang hoạt động'),
+    ('PENDING', 'Chờ duyệt'),
+    ('PAUSED', 'Bảo trì / ngừng'),
+    ('CLOSED', 'Bị từ chối / khóa'),
+  ];
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  static String _fold(Object? value) => '${value ?? ''}'.toLowerCase();
+
+  List<PortalRow> _visible(List<PortalRow> stations) {
+    final query = _fold(_search.text.trim());
+    bool statusMatches(PortalRow station) => switch (_filter) {
+      'ACTIVE' => station['status'] == 'ACTIVE',
+      'PENDING' => station['status'] == 'PENDING',
+      'PAUSED' =>
+        station['status'] == 'MAINTENANCE' || station['status'] == 'OFFLINE',
+      'CLOSED' =>
+        station['status'] == 'REJECTED' || station['status'] == 'LOCKED',
+      _ => true,
+    };
+    bool textMatches(PortalRow station) =>
+        query.isEmpty ||
+        [
+          station['name'],
+          station['address'],
+          station['province'],
+          '#${station['station_id']}',
+        ].any((value) => _fold(value).contains(query));
+    return [
+      for (final station in stations)
+        if (statusMatches(station) && textMatches(station)) station,
+    ]..sort(
+      (a, b) => ((b['station_id'] as num?) ?? 0).compareTo(
+        (a['station_id'] as num?) ?? 0,
+      ),
+    );
+  }
+
+  void _open(String path, Object? stationId) {
+    if (stationId is num) HostStationMemory.stationId = stationId.toInt();
+    context.go('$path?stationId=$stationId');
+  }
 
   @override
   Future<List<PortalRow>> loadRows() => _api.getHostStations();
@@ -107,11 +161,15 @@ class _HostStationsScreenState extends PortalRowsState<HostStationsScreen> {
       if (status == 'MAINTENANCE' || status == 'OFFLINE')
         action('Mở lại trạm', () => _changeStatus(station, 'ACTIVE')),
       TextButton(
-        onPressed: () => context.go('/host/ports?stationId=$id'),
+        onPressed: () => _open('/host/ports', id),
         child: const Text('Xem cổng'),
       ),
       TextButton(
-        onPressed: () => context.go('/host/report?stationId=$id'),
+        onPressed: () => _open('/host/schedule', id),
+        child: const Text('Lịch sạc'),
+      ),
+      TextButton(
+        onPressed: () => _open('/host/report', id),
         child: const Text('Báo cáo tháng'),
       ),
     ];
@@ -133,12 +191,51 @@ class _HostStationsScreenState extends PortalRowsState<HostStationsScreen> {
     ],
     children: [
       ...operationFeedback,
-      dataPane(
-        (stations) => Column(
+      dataPane((stations) {
+        final visible = _visible(stations);
+        return Column(
           children: [
+            if (stations.isNotEmpty) ...[
+              TextField(
+                key: const ValueKey('host-station-search'),
+                controller: _search,
+                decoration: const InputDecoration(
+                  labelText: 'Tìm theo tên, địa chỉ, tỉnh hoặc mã trạm',
+                  prefixIcon: Icon(Icons.search),
+                ),
+                onChanged: (_) => setState(() {}),
+              ),
+              const Gap(8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
+                    for (final (code, label) in _filters)
+                      ChoiceChip(
+                        label: Text(label),
+                        selected: _filter == code,
+                        onSelected: (_) => setState(() => _filter = code),
+                      ),
+                  ],
+                ),
+              ),
+              const Gap(8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: MutedText(
+                  '${visible.length}/${stations.length} trạm · trạm mới nhất ở đầu',
+                  size: 12,
+                ),
+              ),
+              const Gap(8),
+            ],
             if (stations.isEmpty)
-              const AppCard(child: MutedText('Chưa có trạm đăng ký.')),
-            for (final station in stations)
+              const AppCard(child: MutedText('Chưa có trạm đăng ký.'))
+            else if (visible.isEmpty)
+              const AppCard(child: MutedText('Không có trạm khớp bộ lọc.')),
+            for (final station in visible)
               Padding(
                 padding: const EdgeInsets.only(bottom: 12),
                 child: AppCard(
@@ -163,8 +260,8 @@ class _HostStationsScreenState extends PortalRowsState<HostStationsScreen> {
                 ),
               ),
           ],
-        ),
-      ),
+        );
+      }),
     ],
   );
 }
@@ -258,6 +355,22 @@ class _StationFormDialogState extends State<_StationFormDialog> {
   }
 
   String _value(String key) => _text[key]!.text.trim();
+
+  Future<void> _pickOnMap() async {
+    final lat = num.tryParse(_value('lat'));
+    final lng = num.tryParse(_value('lng'));
+    final point = await LocationPickerDialog.show(
+      context,
+      initial: lat == null || lng == null
+          ? null
+          : LatLng(lat.toDouble(), lng.toDouble()),
+    );
+    if (point == null || !mounted) return;
+    setState(() {
+      _text['lat']!.text = point.latitude.toStringAsFixed(6);
+      _text['lng']!.text = point.longitude.toStringAsFixed(6);
+    });
+  }
 
   Widget _field(
     String key,
@@ -511,6 +624,15 @@ class _StationFormDialogState extends State<_StationFormDialog> {
                 : 'Nhập số phút nguyên trong khoảng 15–1440.';
           },
         ),
+      Align(
+        alignment: Alignment.centerLeft,
+        child: TextButton.icon(
+          key: const ValueKey('pick-location-on-map'),
+          onPressed: _pickOnMap,
+          icon: const Icon(Icons.map_outlined, size: 18),
+          label: const Text('Chọn vị trí trên bản đồ'),
+        ),
+      ),
       _field(
         'lat',
         'Vĩ độ · cần khi duyệt trạm',

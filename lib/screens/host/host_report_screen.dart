@@ -98,11 +98,7 @@ class _HostReportScreenState extends PortalRowsState<HostReportScreen> {
             child: MutedText('Chưa có trạm của tài khoản này.'),
           );
         }
-        final station = widget.stationId == null
-            ? stations.first
-            : stations
-                  .where((row) => row['station_id'] == widget.stationId)
-                  .firstOrNull;
+        final station = HostStationMemory.pick(stations, widget.stationId);
         if (station == null) {
           return AppCard(
             child: TextButton(
@@ -263,10 +259,11 @@ class _ReportView extends StatelessWidget {
             WebKpi(
               'Tỷ lệ đúng hạn',
               _pct(onTime['rate']),
-              note: '${_n(onTime['on_time'])}/${_n(onTime['done'])} phiên DONE',
+              note:
+                  '${_n(onTime['on_time'])}/${_n(onTime['done'])} yêu cầu hoàn thành',
             ),
             WebKpi(
-              'Tỷ lệ NO_SHOW',
+              'Tỷ lệ không đến',
               _pct(noShow['rate']),
               note: '${_n(noShow['count'])}/${_n(requests['total'])} yêu cầu',
             ),
