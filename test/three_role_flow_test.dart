@@ -169,6 +169,13 @@ void main() {
     expect(find.text('#31 · ShareGrid Mỹ Khê'), findsOneWidget);
     await tester.tap(find.text('Duyệt & kích hoạt'));
     await tester.pumpAndSettle();
+    final dialog = find.byKey(const ValueKey('approve-station-dialog'));
+    expect(dialog, findsOneWidget);
+    expect(backend.stations[31]!['status'], 'PENDING');
+    await tester.tap(
+      find.descendant(of: dialog, matching: find.text('Duyệt & kích hoạt')),
+    );
+    await tester.pumpAndSettle();
     expect(backend.stations[31]!['status'], 'ACTIVE');
     expect(
       find.textContaining(
@@ -204,6 +211,80 @@ void main() {
     expect(find.text('Cần đủ vĩ độ và kinh độ để duyệt.'), findsOneWidget);
     expect(find.text('Duyệt & kích hoạt'), findsNothing);
     expect(find.text('Từ chối'), findsOneWidget);
+  });
+
+  testWidgets('ADMIN thấy cảnh báo và không duyệt được trạm 0 kW, khác tỉnh', (
+    tester,
+  ) async {
+    final backend = _Backend()
+      ..stations[42] = {
+        'station_id': 42,
+        'cluster_id': 1,
+        'name': 'Trạm Cần Thơ',
+        'address': '1 Ninh Kiều',
+        'status': 'PENDING',
+        'verified': false,
+        'lat': 10.03,
+        'lng': 105.78,
+        'review_warnings': [
+          {
+            'code': 'STATION_POWER_MISSING',
+            'blocking': true,
+            'message': 'Trạm chưa có trần công suất (0 kW).',
+          },
+          {
+            'code': 'PROVINCE_MISMATCH',
+            'blocking': false,
+            'message': 'Trạm ở Cần Thơ nhưng cụm #1 thuộc Đà Nẵng.',
+          },
+        ],
+      };
+
+    await _openAs(tester, backend, 'ADMIN', '/admin/review');
+
+    expect(find.text('Trạm chưa có trần công suất (0 kW).'), findsOneWidget);
+    expect(
+      find.text('Trạm ở Cần Thơ nhưng cụm #1 thuộc Đà Nẵng.'),
+      findsOneWidget,
+    );
+    expect(find.text('Duyệt & kích hoạt'), findsNothing);
+  });
+
+  testWidgets('ADMIN bấm Để sau thì trạm vẫn chờ duyệt', (tester) async {
+    final backend = _Backend()
+      ..stations[43] = {
+        'station_id': 43,
+        'cluster_id': 1,
+        'name': 'Trạm Hòa Khánh',
+        'address': '3 Âu Cơ',
+        'status': 'PENDING',
+        'verified': false,
+        'lat': 16.07,
+        'lng': 108.15,
+        'review_warnings': [
+          {
+            'code': 'STATION_CAP_OVER_CLUSTER',
+            'blocking': false,
+            'message': 'Trần trạm 600 kW lớn hơn trần cụm 500 kW.',
+          },
+        ],
+      };
+
+    await _openAs(tester, backend, 'ADMIN', '/admin/review');
+    await tester.tap(find.text('Duyệt & kích hoạt'));
+    await tester.pumpAndSettle();
+    final dialog = find.byKey(const ValueKey('approve-station-dialog'));
+    expect(
+      find.descendant(
+        of: dialog,
+        matching: find.text('Trần trạm 600 kW lớn hơn trần cụm 500 kW.'),
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Để sau'));
+    await tester.pumpAndSettle();
+
+    expect(backend.stations[43]!['status'], 'PENDING');
   });
 
   testWidgets('ADMIN gỡ duyệt trạm đang chạy đưa trạm về Chờ duyệt', (

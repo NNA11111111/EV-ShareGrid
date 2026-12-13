@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../data/api.dart';
+import '../../theme.dart';
 import '../../widgets/common.dart';
 import '../../widgets/portal_data.dart';
 import '../../widgets/source_badge.dart';
@@ -41,6 +42,61 @@ class _AdminReviewScreenState extends PortalRowsState<AdminReviewScreen> {
   Future<void> _verify(PortalRow station, bool value) =>
       perform(() => _api.verifyStation(_id(station), value), _describe);
 
+  static List<PortalRow> _warnings(PortalRow station) =>
+      portalRows(station['review_warnings']);
+
+  static bool _blocked(PortalRow station) =>
+      _warnings(station).any((warning) => warning['blocking'] == true);
+
+  Future<void> _approve(PortalRow station) async {
+    final warnings = _warnings(station);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const ValueKey('approve-station-dialog'),
+        title: Text('Duyệt và kích hoạt trạm #${_id(station)}?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            BoldText('${station['name']}'),
+            MutedText('${station['address']} · ${station['province'] ?? ''}'),
+            MutedText(
+              'Cụm #${station['cluster_id']}'
+              '${station['cluster_name'] == null ? '' : ' ${station['cluster_name']}'}'
+              ' · trần trạm ${station['station_power_kw']} kW'
+              ' · ${station['active_port_count'] ?? 0} cổng hoạt động',
+            ),
+            const Gap(8),
+            const Text(
+              'Trạm sẽ hiện trên bản đồ và nhận đặt lịch ngay; cụm sẽ được '
+              'tối ưu lại.',
+            ),
+            for (final warning in warnings) ...[
+              const Gap(6),
+              Text(
+                '${warning['message']}',
+                style: const TextStyle(color: AppColors.warning),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Để sau'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Duyệt & kích hoạt'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    await _verify(station, true);
+  }
+
   Future<String?> _askReason(String title) async {
     final form = await askPortalFields(context, title, const {
       'reason': PortalField('Lý do'),
@@ -70,12 +126,8 @@ class _AdminReviewScreenState extends PortalRowsState<AdminReviewScreen> {
         ? FilledButton(onPressed: working ? null : onTap, child: Text(label))
         : TextButton(onPressed: working ? null : onTap, child: Text(label));
     return [
-      if (status == 'PENDING' && located)
-        action(
-          'Duyệt & kích hoạt',
-          () => _verify(station, true),
-          primary: true,
-        ),
+      if (status == 'PENDING' && located && !_blocked(station))
+        action('Duyệt & kích hoạt', () => _approve(station), primary: true),
       if (status == 'PENDING') action('Từ chối', () => _reject(station)),
       if (status == 'ACTIVE' && station['verified'] == true)
         action('Gỡ duyệt · chuyển về chờ duyệt', () => _verify(station, false)),
@@ -135,12 +187,23 @@ class _AdminReviewScreenState extends PortalRowsState<AdminReviewScreen> {
                         '${station['address']} · Cụm #${station['cluster_id']} · '
                         '${stationStatusLabel('${station['status']}')}',
                       ),
-                      if (station['lat'] == null || station['lng'] == null)
-                        const MutedText('Cần đủ vĩ độ và kinh độ để duyệt.')
-                      else
+                      if (station['lat'] != null && station['lng'] != null)
                         MutedText(
                           'Tọa độ tham khảo · ${station['lat']}, ${station['lng']}',
                         ),
+                      for (final warning in _warnings(station))
+                        Text(
+                          '${warning['message']}',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: warning['blocking'] == true
+                                ? AppColors.red
+                                : AppColors.warning,
+                          ),
+                        ),
+                      if (station['review_warnings'] == null &&
+                          (station['lat'] == null || station['lng'] == null))
+                        const MutedText('Cần đủ vĩ độ và kinh độ để duyệt.'),
                       StationSources(station),
                       Wrap(spacing: 8, children: _actions(station)),
                     ],

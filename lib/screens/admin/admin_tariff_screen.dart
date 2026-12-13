@@ -130,6 +130,14 @@ class AdminTariffScreen extends StatefulWidget {
 
   @override
   State<AdminTariffScreen> createState() => _AdminTariffScreenState();
+
+  static _AdminTariffScreenState? _active;
+
+  static Future<bool> confirmLeave(BuildContext context) async {
+    final state = _active;
+    if (state == null || !state._dirty) return true;
+    return _askDiscard(context);
+  }
 }
 
 class _AdminTariffScreenState extends PortalRowsState<AdminTariffScreen> {
@@ -141,12 +149,36 @@ class _AdminTariffScreenState extends PortalRowsState<AdminTariffScreen> {
   var _drafts = <String, List<_Window>>{};
   var _errors = <String>[];
   final _validFrom = TextEditingController(text: _vnToday());
+  String? _baseline;
 
   @override
   Future<List<PortalRow>> loadRows() => _api.getAdminClusters();
 
   @override
+  void initState() {
+    super.initState();
+    AdminTariffScreen._active = this;
+  }
+
+  String _signature() => [
+    _validFrom.text.trim(),
+    for (final (day, _) in _dayTypes)
+      for (final window in _drafts[day] ?? const <_Window>[])
+        '$day|${window.band}|${window.start.text.trim()}|'
+            '${window.end.text.trim()}|${window.price.text.trim()}',
+  ].join(';');
+
+  bool get _dirty => _baseline != null && _signature() != _baseline;
+
+  Future<void> _selectCluster(int? id) async {
+    if (id == null || id == _draftCluster) return;
+    if (_dirty && !await _askDiscard(context)) return;
+    if (mounted) setState(() => _selected = id);
+  }
+
+  @override
   void dispose() {
+    if (AdminTariffScreen._active == this) AdminTariffScreen._active = null;
     _disposeDrafts(_drafts);
     _validFrom.dispose();
     super.dispose();
@@ -189,6 +221,7 @@ class _AdminTariffScreenState extends PortalRowsState<AdminTariffScreen> {
     _drafts = drafts;
     _draftCluster = (cluster['cluster_id'] as num).toInt();
     _errors = [];
+    _baseline = _signature();
   }
 
   void _addWindow(String day) {
@@ -231,9 +264,17 @@ class _AdminTariffScreenState extends PortalRowsState<AdminTariffScreen> {
             'price_vnd_kwh': _priceValue(window.price.text),
           },
     ];
+    final saved = _signature();
     await perform(
-      () =>
-          _api.replaceClusterTariffs(clusterId, tariffs, validFrom: validFrom),
+      () async {
+        final result = await _api.replaceClusterTariffs(
+          clusterId,
+          tariffs,
+          validFrom: validFrom,
+        );
+        _baseline = saved;
+        return result;
+      },
       (result) =>
           'Đã lưu ${result['count'] ?? tariffs.length} khung giá, hiệu lực từ '
           '${result['valid_from'] ?? validFrom} · ${optimizationLabel(result)}',
@@ -283,9 +324,7 @@ class _AdminTariffScreenState extends PortalRowsState<AdminTariffScreen> {
                     child: Text('${row['name']}'),
                   ),
               ],
-              onChanged: working
-                  ? null
-                  : (id) => setState(() => _selected = id),
+              onChanged: working ? null : _selectCluster,
             ),
             const Gap(12),
             if (_converted) ...[
@@ -377,6 +416,30 @@ class _AdminTariffScreenState extends PortalRowsState<AdminTariffScreen> {
       }),
     ],
   );
+}
+
+Future<bool> _askDiscard(BuildContext context) async {
+  final leave = await showDialog<bool>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      key: const ValueKey('tariff-unsaved-dialog'),
+      title: const Text('Bỏ biểu giá đang soạn?'),
+      content: const Text(
+        'Biểu giá đang soạn chưa được lưu. Rời đi sẽ mất các thay đổi này.',
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext, false),
+          child: const Text('Ở lại'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext, true),
+          child: const Text('Bỏ thay đổi'),
+        ),
+      ],
+    ),
+  );
+  return leave == true;
 }
 
 class _WindowRow extends StatelessWidget {

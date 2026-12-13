@@ -141,7 +141,14 @@ List<RouteBase> _webRoutes(ApiClient client) => [
   GoRoute(path: '/admin', redirect: (_, _) => '/admin/clusters'),
   _page('/admin/clusters', () => AdminClustersScreen(client: client)),
   _page('/admin/review', () => AdminReviewScreen(client: client)),
-  _page('/admin/tariff', () => AdminTariffScreen(client: client)),
+  GoRoute(
+    path: '/admin/tariff',
+    onExit: (context, state) => AdminTariffScreen.confirmLeave(context),
+    pageBuilder: (context, state) => NoTransitionPage(
+      key: state.pageKey,
+      child: AdminTariffScreen(client: client),
+    ),
+  ),
   _page('/admin/solver', () => AdminSolverScreen(client: client)),
   _page('/admin/benchmark', () => AdminBenchmarkScreen(client: client)),
   _page('/admin/forecast', () => AdminForecastScreen(client: client)),
