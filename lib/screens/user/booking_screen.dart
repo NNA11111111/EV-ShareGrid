@@ -152,14 +152,11 @@ class _BookingScreenState extends State<BookingScreen> {
       _loadError = null;
     });
     try {
-      if (vehicles.isEmpty) {
-        throw const FormatException(
-          'Tài khoản chưa có xe đăng ký trên máy chủ.',
-        );
-      }
       final stations = await _api.getActiveStations();
       if (stations.isEmpty) {
-        throw const FormatException('Máy chủ chưa có trạm ACTIVE để đặt lịch.');
+        throw const FormatException(
+          'Chưa có trạm nào đang hoạt động để đặt lịch.',
+        );
       }
       final selected = stations
           .where((station) => station['station_id'] == widget.stationId)
@@ -433,7 +430,9 @@ class _BookingScreenState extends State<BookingScreen> {
   String _errorMessage(Object error) => switch (error) {
     ApiException(code: _?) => error.message,
     ApiException() => error.userMessage,
-    _ => 'Không thể kết nối máy chủ: $error',
+    FormatException(:final message) => message,
+    TimeoutException() => 'Máy chủ phản hồi quá lâu. Vui lòng thử lại.',
+    _ => 'Không thể kết nối máy chủ. Vui lòng thử lại.',
   };
 
   String get _connector => _vehicle?['connector_type']?.toString() ?? '';
@@ -793,9 +792,19 @@ class _BookingScreenState extends State<BookingScreen> {
         _Section(
           label: '1. Chọn xe',
           children: [
-            if (_vehicles.isEmpty)
-              MutedText('Tài khoản chưa có xe thật để đặt lịch.', size: 13)
-            else
+            if (_vehicles.isEmpty) ...[
+              const MutedText(
+                'Bạn chưa đăng ký xe nào. Thêm xe để đặt lịch sạc.',
+                size: 13,
+              ),
+              const Gap(8),
+              AppButton(
+                label: 'Thêm xe',
+                kind: AppButtonKind.soft,
+                height: 44,
+                onPressed: () => context.go('/garage'),
+              ),
+            ] else
               DropdownButtonFormField<int>(
                 initialValue: (_vehicle?['vehicle_id'] as num?)?.toInt(),
                 isExpanded: true,

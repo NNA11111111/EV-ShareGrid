@@ -20,6 +20,7 @@ class _AdminForecastScreenState extends PortalRowsState<AdminForecastScreen> {
   ApiClient get _api => widget.client ?? apiClient;
   int? _cluster;
   String _model = 'BEST';
+  bool _includeSimulated = false;
   bool _running = false;
   PortalRow? _forecast;
   PortalRow? _training;
@@ -38,7 +39,11 @@ class _AdminForecastScreenState extends PortalRowsState<AdminForecastScreen> {
       _error = null;
     });
     try {
-      final result = await _api.runForecast(id, _model);
+      final result = await _api.runForecast(
+        id,
+        _model,
+        includeSimulated: _includeSimulated,
+      );
       if (!mounted) return;
       setState(() {
         _forecast = result;
@@ -59,7 +64,10 @@ class _AdminForecastScreenState extends PortalRowsState<AdminForecastScreen> {
       _error = null;
     });
     try {
-      final result = await _api.trainForecast(id);
+      final result = await _api.trainForecast(
+        id,
+        includeSimulated: _includeSimulated,
+      );
       if (mounted) setState(() => _training = result);
     } catch (error) {
       if (mounted) setState(() => _error = error);
@@ -144,7 +152,20 @@ class _AdminForecastScreenState extends PortalRowsState<AdminForecastScreen> {
                       ? null
                       : (value) => setState(() => _model = value!),
                 ),
-                const Gap(12),
+                const Gap(4),
+                SwitchListTile(
+                  key: const ValueKey('include-simulated'),
+                  contentPadding: EdgeInsets.zero,
+                  value: _includeSimulated,
+                  title: const Text('Dùng lịch sử mô phỏng'),
+                  subtitle: const Text(
+                    'Thêm lượt check-in mô phỏng vào dữ liệu huấn luyện; kết quả mang nhãn Mô phỏng.',
+                  ),
+                  onChanged: _running
+                      ? null
+                      : (value) => setState(() => _includeSimulated = value),
+                ),
+                const Gap(8),
                 Wrap(
                   spacing: 10,
                   runSpacing: 10,
@@ -165,7 +186,33 @@ class _AdminForecastScreenState extends PortalRowsState<AdminForecastScreen> {
           );
         }),
         if (_running) const LinearProgressIndicator(),
-        if (_error != null) ApiErrorCard(error: _error!),
+        if (_error case ApiException(code: 'FORECAST_NO_HISTORY'))
+          AppCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const BoldText('Chưa có lịch sử check-in để dự báo'),
+                const Gap(4),
+                MutedText(
+                  _includeSimulated
+                      ? 'Cụm này chưa có lượt check-in nào, kể cả dữ liệu mô phỏng. Hãy nạp lịch sử mô phỏng (bước seed) rồi thử lại.'
+                      : 'Cụm này chưa có lượt check-in thực tế. Bật "Dùng lịch sử mô phỏng" để thử mô hình với dữ liệu mô phỏng.',
+                ),
+                if (!_includeSimulated)
+                  TextButton(
+                    onPressed: _running
+                        ? null
+                        : () => setState(() {
+                            _includeSimulated = true;
+                            _error = null;
+                          }),
+                    child: const Text('Bật dữ liệu mô phỏng'),
+                  ),
+              ],
+            ),
+          )
+        else if (_error != null)
+          ApiErrorCard(error: _error!),
         if (_training != null)
           AppCard(
             child: Column(

@@ -414,7 +414,7 @@ void main() {
             'code': 'BENCHMARK_NO_RESULTS',
             'message': 'AI Engine không chạy được thuật toán nào đã chọn.',
             'details': {
-              'not_implemented': ['NSGA_II'],
+              'not_implemented': ['EDF'],
             },
             'suggestions': [],
           },
@@ -426,19 +426,111 @@ void main() {
     await tester.tap(find.text('Ca kiểm chuẩn Trang 20 (snapshot gửi kèm)'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('LLF'));
-    await tester.tap(find.text('NSGA_II'));
+    await tester.tap(find.text('EDF'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Chạy benchmark'));
     await tester.pumpAndSettle();
 
     expect(posts, hasLength(1));
     expect(posts.single['scenario_id'], 'page20');
-    expect(posts.single['algorithms'], ['MILP_MPC', 'NSGA_II']);
+    expect(posts.single['algorithms'], ['MILP_MPC', 'EDF']);
     expect(posts.single['repeats'], 1);
     expect((posts.single['snapshot'] as Map)['input_version'], 'page20-v1');
     expect(
       find.text('AI Engine không chạy được thuật toán nào đã chọn. (HTTP 409)'),
       findsOneWidget,
     );
+  });
+
+  testWidgets('shows only the algorithms the AI Engine reports', (
+    tester,
+  ) async {
+    await _open(
+      tester,
+      (_) async =>
+          _json({'source': 'benchmark_result', 'count': 0, 'results': []}),
+      other: (request) async => _json({
+        'count': _scenarios.length,
+        'data': _scenarios,
+        'algorithms': ['MILP_MPC', 'LLF', 'EDF', 'NSGA_II'],
+        'algorithms_source': 'AI_ENGINE',
+      }),
+    );
+    await tester.pumpAndSettle();
+
+    for (final name in ['MILP_MPC', 'LLF', 'EDF']) {
+      expect(find.text(name), findsOneWidget);
+    }
+    for (final name in ['NSGA_II', 'CP_SAT', 'MILP', 'LP_MPC', 'ASAP']) {
+      expect(find.text(name), findsNothing);
+    }
+    expect(find.textContaining('Chưa đọc được danh sách'), findsNothing);
+  });
+
+  testWidgets('runs a large seeded scenario one algorithm at a time', (
+    tester,
+  ) async {
+    final posts = <Map<String, dynamic>>[];
+    final scenario = {
+      ..._scenarios.first,
+      'name': 'Kịch bản Test 100 requests',
+      'active_requests': 100,
+      'runnable': true,
+      'run_source': 'SCENARIO_FILE',
+    };
+    await _open(
+      tester,
+      (_) async =>
+          _json({'source': 'benchmark_result', 'count': 0, 'results': []}),
+      other: (request) async {
+        if (request.url.path == _scenariosPath) {
+          return _json({
+            'count': 1,
+            'data': [scenario],
+            'algorithms': benchmarkAlgorithms,
+            'algorithms_source': 'AI_ENGINE',
+          });
+        }
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        posts.add(body);
+        final algorithm = (body['algorithms'] as List).single as String;
+        return _json({
+          'scenario_id': 1,
+          'scenario_name': 'Kịch bản Test 100 requests',
+          'code_version': 'abc123def456',
+          'is_simulated': true,
+          'seed': 42,
+          'repeats': 1,
+          'not_implemented': [],
+          'summary': [
+            {
+              'algorithm': algorithm,
+              'status': 'FEASIBLE',
+              'actual_algorithms': [algorithm],
+              'kpi': {'total_cost_vnd': 1000},
+              'solve_ms_mean': 12.0,
+            },
+          ],
+          'results': [_historyRow(algorithm: algorithm)],
+        });
+      },
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Kịch bản Test 100 requests'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Chạy benchmark'));
+    await tester.pumpAndSettle();
+
+    expect(
+      [for (final post in posts) post['algorithms']],
+      [
+        ['MILP_MPC'],
+        ['LLF'],
+      ],
+    );
+    expect(find.textContaining('MILP_MPC · FEASIBLE'), findsOneWidget);
+    expect(find.textContaining('LLF · FEASIBLE'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

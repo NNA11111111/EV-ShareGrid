@@ -7,6 +7,7 @@ import 'package:ev_sharegrid/screens/user/booking_screen.dart';
 import 'package:ev_sharegrid/theme.dart';
 import 'package:ev_sharegrid/widgets/charts.dart';
 import 'package:ev_sharegrid/widgets/common.dart';
+import 'package:ev_sharegrid/widgets/glass.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -97,6 +98,11 @@ class _Backend {
             },
           ],
         },
+        '/api/v1/requests/me' => {
+          'data': [
+            {'request_id': 41, 'status': 'SCHEDULED', 'station_id': 24},
+          ],
+        },
         '/api/v1/requests/41/schedule' => schedule,
         '/api/v1/requests/41/confirm' => {
           'request_id': 41,
@@ -126,15 +132,16 @@ class _Backend {
 
 Future<_Backend> _open(
   WidgetTester tester,
-  Map<String, dynamic> schedule,
-) async {
+  Map<String, dynamic> schedule, {
+  String location = '/schedule?requestId=41',
+}) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(430, 2400);
   addTearDown(tester.view.reset);
   final backend = _Backend(schedule);
   await backend.api.login(email: 'user@example.test', password: 'fixture');
   await tester.pumpWidget(
-    EvShareGridApp(initialLocation: '/schedule?requestId=41', api: backend.api),
+    EvShareGridApp(initialLocation: location, api: backend.api),
   );
   await tester.pumpAndSettle();
   return backend;
@@ -205,6 +212,24 @@ void main() {
     expect(find.textContaining('Cổng P2'), findsWidgets);
     expect(find.textContaining('Cổng 77'), findsNothing);
     expect(find.textContaining('Lịch dự phòng'), findsOneWidget);
+  });
+
+  testWidgets('tab Thông minh vẫn hiện thanh tab cùng thanh hành động', (
+    tester,
+  ) async {
+    await _open(tester, _schedule(), location: '/schedule');
+
+    expect(find.text('Xác nhận lịch'), findsOneWidget);
+    expect(find.byType(GlassActionBar), findsOneWidget);
+    final nav = tester.widget<GlassNavBar>(find.byType(GlassNavBar));
+    expect(nav.current, UserTab.smart);
+  });
+
+  testWidgets('màn kết quả lịch không có nút back', (tester) async {
+    await _open(tester, _schedule(), location: '/schedule');
+
+    expect(find.text('Kết quả lịch sạc'), findsOneWidget);
+    expect(find.byIcon(Icons.arrow_back_rounded), findsNothing);
   });
 
   testWidgets('Hủy & đặt lại: hủy yêu cầu rồi mở form điền sẵn', (

@@ -394,3 +394,50 @@ def test_late_replay_outside_the_horizon_returns_the_original_request_and_job(wo
         cursor.execute("SELECT COUNT(*) FROM optimization_job")
         assert cursor.fetchone()[0] == 1
     db_conn.commit()
+
+
+def _insert_pending_event(db_conn, cluster_id, age):
+    with db_conn.cursor() as cursor:
+        cursor.execute(
+            """
+            INSERT INTO outbox_event (cluster_id, aggregate_type, aggregate_id, event_type, payload_json, created_at)
+            VALUES (%s, 'GRID_CLUSTER', %s, 'NEW_BOOKING', '{}'::jsonb, clock_timestamp() - %s)
+            RETURNING event_id
+            """,
+            (cluster_id, cluster_id, age),
+        )
+        event_id = cursor.fetchone()[0]
+    db_conn.commit()
+    return event_id
+
+
+def _event_status(db_conn, event_id):
+    with db_conn.cursor() as cursor:
+        cursor.execute("SELECT status FROM outbox_event WHERE event_id = %s", (event_id,))
+        status = cursor.fetchone()[0]
+    db_conn.commit()
+    return status
+
+
+def test_orphan_pending_event_without_a_job_is_picked_up_and_published(world, db_conn):
+    orphan = _insert_pending_event(db_conn, world["cluster_id"], timedelta(days=25))
+
+    worker.run_until_idle("test-worker")
+
+    assert _event_status(db_conn, orphan) == "PUBLISHED"
+    with db_conn.cursor() as cursor:
+        cursor.execute("SELECT status FROM optimization_job WHERE %s = ANY(event_ids)", (orphan,))
+        assert [row[0] for row in cursor.fetchall()] == ["COMPLETED"]
+    db_conn.commit()
+
+
+def test_fresh_pending_event_is_left_for_the_route_that_created_it(world, db_conn):
+    fresh = _insert_pending_event(db_conn, world["cluster_id"], timedelta(seconds=5))
+
+    worker.run_until_idle("test-worker")
+
+    assert _event_status(db_conn, fresh) == "PENDING"
+    with db_conn.cursor() as cursor:
+        cursor.execute("SELECT COUNT(*) FROM optimization_job")
+        assert cursor.fetchone()[0] == 0
+    db_conn.commit()

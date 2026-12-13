@@ -90,7 +90,8 @@ class _WalkInScreenState extends State<WalkInScreen> {
   static String _message(Object error) => switch (error) {
     ApiException(code: _?) => error.message,
     ApiException() => error.userMessage,
-    _ => 'Không thể kết nối máy chủ: $error',
+    FormatException(:final message) => message,
+    _ => 'Không thể kết nối máy chủ. Vui lòng thử lại.',
   };
 
   Future<void> _submit() async {

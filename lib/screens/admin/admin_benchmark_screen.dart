@@ -17,15 +17,12 @@ import 'admin_common.dart';
 const benchmarkAlgorithms = [
   'MILP_MPC',
   'LP_MPC',
+  'MASTER_LP',
   'LLF',
   'FCFS',
   'EDF',
   'EQUAL_SHARE',
   'ASAP',
-  'NSGA_II',
-  'CP_SAT',
-  'MILP',
-  'MASTER_LP',
 ];
 
 /// The hand-checked example (report §16.5), sent as a snapshot labelled
@@ -56,6 +53,8 @@ class _AdminBenchmarkScreenState extends State<AdminBenchmarkScreen> {
 
   // Scenario and algorithm picker.
   List<BenchmarkScenario> _scenarios = const [];
+  List<String> _available = benchmarkAlgorithms;
+  bool _algorithmsFromAi = false;
   String? _scenarioError;
   String? _selectedKey;
   final Set<String> _algorithms = {'MILP_MPC', 'LLF'};
@@ -63,6 +62,7 @@ class _AdminBenchmarkScreenState extends State<AdminBenchmarkScreen> {
 
   // Latest run.
   bool _running = false;
+  String? _progress;
   Map<String, dynamic>? _latestRun;
   String? _runError;
   int? _runMs;
@@ -99,10 +99,26 @@ class _AdminBenchmarkScreenState extends State<AdminBenchmarkScreen> {
   Future<void> _loadScenarios() async {
     setState(() => _scenarioError = null);
     try {
-      final rows = await _api.getBenchmarkScenarios();
-      final scenarios = [for (final row in rows) BenchmarkScenario(row)];
+      final body = await _api.getBenchmarkScenarios();
+      final scenarios = [
+        for (final row in portalRows(body['data'])) BenchmarkScenario(row),
+      ];
+      final reported = [
+        for (final name in (body['algorithms'] as List?) ?? const [])
+          if (benchmarkAlgorithms.contains(name)) name as String,
+      ];
       if (!mounted) return;
-      setState(() => _scenarios = scenarios);
+      setState(() {
+        _scenarios = scenarios;
+        if (reported.isNotEmpty) {
+          _available = [
+            for (final name in benchmarkAlgorithms)
+              if (reported.contains(name)) name,
+          ];
+          _algorithms.retainWhere(_available.contains);
+        }
+        _algorithmsFromAi = body['algorithms_source'] == 'AI_ENGINE';
+      });
     } catch (error) {
       if (!mounted) return;
       setState(
@@ -158,7 +174,7 @@ class _AdminBenchmarkScreenState extends State<AdminBenchmarkScreen> {
     if (!_canRun) return;
     final selected = _selected;
     final algorithms = [
-      for (final name in benchmarkAlgorithms)
+      for (final name in _available)
         if (_algorithms.contains(name)) name,
     ];
     final watch = Stopwatch()..start();
@@ -177,9 +193,30 @@ class _AdminBenchmarkScreenState extends State<AdminBenchmarkScreen> {
           repeats: _repeats,
           snapshot: jsonDecode(json) as Map<String, dynamic>,
         );
+      } else if (selected!.runsPerAlgorithm) {
+        final summary = <Object?>[];
+        final saved = <Object?>[];
+        Map<String, dynamic> last = const {};
+        for (var i = 0; i < algorithms.length; i++) {
+          if (mounted) {
+            setState(
+              () => _progress =
+                  'Đang chạy ${algorithms[i]} (${i + 1}/${algorithms.length}) · '
+                  '${vnInt(selected.activeRequests ?? 0)} request',
+            );
+          }
+          last = await _api.runBenchmark(
+            scenarioId: selected.runKey!,
+            algorithms: [algorithms[i]],
+            repeats: _repeats,
+          );
+          summary.addAll((last['summary'] as List?) ?? const []);
+          saved.addAll((last['results'] as List?) ?? const []);
+        }
+        result = {...last, 'summary': summary, 'results': saved};
       } else {
         result = await _api.runBenchmark(
-          scenarioId: selected!.runKey!,
+          scenarioId: selected.runKey!,
           algorithms: algorithms,
           repeats: _repeats,
         );
@@ -210,7 +247,12 @@ class _AdminBenchmarkScreenState extends State<AdminBenchmarkScreen> {
         );
       }
     } finally {
-      if (mounted) setState(() => _running = false);
+      if (mounted) {
+        setState(() {
+          _running = false;
+          _progress = null;
+        });
+      }
     }
   }
 
@@ -389,7 +431,7 @@ class _AdminBenchmarkScreenState extends State<AdminBenchmarkScreen> {
         spacing: 8,
         runSpacing: 8,
         children: [
-          for (final name in benchmarkAlgorithms)
+          for (final name in _available)
             FilterChipX(
               name,
               selected: _algorithms.contains(name),
@@ -419,6 +461,15 @@ class _AdminBenchmarkScreenState extends State<AdminBenchmarkScreen> {
           ),
         ],
       ),
+      if (!_algorithmsFromAi && _scenarios.isNotEmpty)
+        const InfoNote(
+          'Chưa đọc được danh sách thuật toán từ AI Engine; đang hiện các thuật toán theo hợp đồng API.',
+          warn: true,
+        ),
+      if (_selected case final scenario? when scenario.runsPerAlgorithm)
+        const InfoNote(
+          'Kịch bản lớn chạy lần lượt từng thuật toán, mỗi cụm một lượt giải; có thể mất vài phút.',
+        ),
       if (_algorithms.isEmpty)
         const InfoNote('Chọn ít nhất một thuật toán.', warn: true),
       Align(
@@ -496,6 +547,7 @@ class _AdminBenchmarkScreenState extends State<AdminBenchmarkScreen> {
       _scenarioCard(),
       _algorithmCard(),
       if (_running) const LinearProgressIndicator(),
+      if (_progress case final progress?) MutedText(progress, size: 13),
       if (_runError != null) InfoNote(_runError!, warn: true),
       if (_latestRun case final run?) _latestRunCard(run),
       if (_loading) const LinearProgressIndicator(minHeight: 3),
