@@ -81,8 +81,9 @@ class _BookingScreenState extends State<BookingScreen> {
   @override
   void initState() {
     super.initState();
-    _arrival = _horizonStart().add(_slot);
-    _departure = _arrival.add(const Duration(hours: 2));
+    final now = DateTime.now();
+    _arrival = quickChargeArrival(now);
+    _departure = quickChargeDeparture(now);
     _applyPrefillTimes();
     _loadUserData();
   }
@@ -402,16 +403,7 @@ class _BookingScreenState extends State<BookingScreen> {
     return _idempotencyKey!;
   }
 
-  DateTime _horizonStart() {
-    final now = DateTime.now().toUtc();
-    return DateTime.utc(
-      now.year,
-      now.month,
-      now.day,
-      now.hour,
-      now.minute - now.minute % _slot.inMinutes,
-    );
-  }
+  DateTime _horizonStart() => floorToChargingSlot(DateTime.now());
 
   String? _validateTimes() {
     if (!_departure.isAfter(_arrival)) {
