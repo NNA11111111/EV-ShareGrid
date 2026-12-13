@@ -94,3 +94,22 @@ def test_rejects_file_not_named_as_migration(pg_database_url, tmp_path):
 
     with pytest.raises(ValueError, match="NNN_"):
         apply_migrations(pg_database_url, tmp_path)
+
+
+def test_power_slot_checks_keep_old_dirty_rows_but_block_new_ones(db_conn):
+    with db_conn.cursor() as cursor:
+        cursor.execute("ALTER TABLE schedule DROP CONSTRAINT chk_schedule_slot_aligned")
+        cursor.execute("INSERT INTO schedule (slot_start, power_kw) VALUES ('2026-12-10T10:07:00+07:00', 1)")
+        cursor.execute((MIGRATIONS_DIR / "371_power_slot_checks.sql").read_text(encoding="utf-8"))
+        cursor.execute(
+            "SELECT conname, convalidated FROM pg_constraint WHERE conname IN "
+            "('chk_schedule_slot_aligned', 'chk_station_power_non_negative', 'chk_cluster_grid_limit_positive')"
+        )
+        assert dict(cursor.fetchall()) == {
+            "chk_schedule_slot_aligned": False,
+            "chk_station_power_non_negative": True,
+            "chk_cluster_grid_limit_positive": True,
+        }
+        with pytest.raises(psycopg2.errors.CheckViolation):
+            cursor.execute("INSERT INTO schedule (slot_start, power_kw) VALUES ('2026-12-10T10:08:00+07:00', 1)")
+    db_conn.rollback()
