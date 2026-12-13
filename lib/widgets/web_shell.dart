@@ -33,6 +33,7 @@ const _hostItems = [
   _NavItem('/host/stations', AppIcons.station, 'Trạm của tôi'),
   _NavItem('/host/ports', AppIcons.tool, 'Cổng sạc & bảo trì'),
   _NavItem('/host/schedule', AppIcons.calendar, 'Lịch sạc tại trạm'),
+  _NavItem('/host/report', AppIcons.chart, 'Báo cáo tháng'),
 ];
 
 const _adminItems = [
@@ -41,7 +42,8 @@ const _adminItems = [
   _NavItem('/admin/tariff', AppIcons.money, 'Biểu giá điện'),
   _NavItem('/admin/solver', Icons.monitor_heart_outlined, 'Giám sát solver'),
   _NavItem('/admin/benchmark', Icons.science_outlined, 'Mô phỏng & Benchmark'),
-  _NavItem('/admin/forecast', AppIcons.chart, 'Dự báo nhu cầu'),
+  _NavItem('/admin/forecast', AppIcons.chart, 'Dự báo nhu cầu (thử nghiệm)'),
+  _NavItem('/admin/audit', Icons.history_outlined, 'Audit log'),
 ];
 
 /// Khung web cho cổng HOST và ADMIN: sidebar sáng (kính), mục chọn Sky 200,

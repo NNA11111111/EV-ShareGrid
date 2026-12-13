@@ -165,6 +165,17 @@ class Pill extends StatelessWidget {
   }
 }
 
+/// Trạng thái solver (optimization_run) và job (optimization_job) dùng chung một
+/// bảng màu cho màn kết quả lịch của USER và màn giám sát ADMIN.
+Widget solverStatusPill(String status) => switch (status) {
+  'OPTIMAL' || 'COMPLETED' => Pill.success(status),
+  'FEASIBLE' || 'RUNNING' => Pill.sky(status),
+  'FALLBACK' => Pill.warning(status, icon: Icons.warning_amber_rounded),
+  'SUPERSEDED' => Pill.warning(status),
+  'ERROR' || 'INFEASIBLE' || 'FAILED' => Pill.danger(status),
+  _ => Pill.neutral(status),
+};
+
 /// Nhãn bắt buộc cho số liệu không đo thật.
 class SimTag extends StatelessWidget {
   const SimTag({super.key, this.text = 'Mô phỏng'});

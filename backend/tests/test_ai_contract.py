@@ -4,8 +4,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from backend import tariff_book
 from backend.ai_contract import (
-    _build_tariffs,
     build_cluster_snapshot,
     pick_request_result,
     to_ai_connector,
@@ -46,19 +46,16 @@ def test_tariffs_prefer_evn_on_saturday_and_sunday(day, expected_price):
     ])
     start = datetime(2026, 11, day, 17, 30, tzinfo=TZ)
     end = start + timedelta(hours=5)
-    assert _build_tariffs(cursor, 1, start, end) == [{
-        "start_time": start.isoformat(),
-        "end_time": end.isoformat(),
-        "price_vnd_kwh": expected_price,
-    }]
+    intervals = tariff_book.timeline(cursor, 1, start, end)
+    assert [(i.start, i.end, i.price_vnd_kwh) for i in intervals] == [(start, end, expected_price)]
 
 
 @pytest.mark.parametrize(("day", "expected_price"), [(20, 1600), (21, 2400), (22, 2400)])
 def test_tariffs_fall_back_to_legacy_day_types(day, expected_price):
     cursor = TariffCursor([tariff_row("WEEKDAY", 1600), tariff_row("WEEKEND", 2400)])
     start = datetime(2026, 11, day, 17, 30, tzinfo=TZ)
-    tariffs = _build_tariffs(cursor, 1, start, start + timedelta(hours=1))
-    assert [row["price_vnd_kwh"] for row in tariffs] == [expected_price]
+    intervals = tariff_book.timeline(cursor, 1, start, start + timedelta(hours=1))
+    assert [interval.price_vnd_kwh for interval in intervals] == [expected_price]
 
 
 class SnapshotCursor:
@@ -171,7 +168,7 @@ def test_to_ai_connector_rejects_unknown_name_clearly():
         to_ai_connector("TeslaSuperPlug")
 
 
-def test_build_cluster_snapshot_matches_ai_contract_and_only_freezes_elapsed_slots():
+def test_build_cluster_snapshot_matches_ai_contract_and_freezes_elapsed_and_running_slots():
     cursor = SnapshotCursor()
     now = datetime(2026, 11, 18, 17, 7, tzinfo=TZ)
 
@@ -186,7 +183,8 @@ def test_build_cluster_snapshot_matches_ai_contract_and_only_freezes_elapsed_slo
     assert snapshot["requests"][0]["locked_port_id"] == "20"
     assert snapshot["stations"][0]["ports"][0]["status"] == "ACTIVE"
     assert [slot["slot_start"] for slot in snapshot["previous_schedule"]] == [
-        "2026-11-18T16:45:00+07:00"
+        "2026-11-18T16:45:00+07:00",
+        "2026-11-18T17:00:00+07:00",  # slot 0 đang chạy lúc 17:07 (NEW-N09)
     ]
     assert snapshot["snapshot_time"] == "2026-11-18T17:00:00+07:00"
     assert snapshot["tariffs"][0]["start_time"] == "2026-11-18T17:00:00+07:00"
@@ -220,3 +218,77 @@ def test_pick_request_result_matches_numeric_and_string_ids():
     assert pick_request_result(body, 31) == {"request_id": "31", "shortfall_kwh": 1.25}
     with pytest.raises(LookupError, match="request_id=32"):
         pick_request_result(body, 32)
+
+
+# EV-N01: giờ mở cửa lặp theo ngày và SOC tại snapshot.
+from backend.ai_contract import _station_intervals, snapshot_soc_pct  # noqa: E402
+
+
+def _station(open_time, close_time, is_24h=False):
+    return {"station_id": 10, "open_time": open_time, "close_time": close_time, "is_24h": is_24h}
+
+
+def test_station_intervals_repeat_daily_inside_horizon():
+    start = datetime(2026, 11, 18, 8, 0, tzinfo=TZ)
+    end = start + timedelta(hours=24)
+    assert _station_intervals(_station(time(6), time(22)), start, end) == [
+        (start, datetime(2026, 11, 18, 22, 0, tzinfo=TZ)),
+        (datetime(2026, 11, 19, 6, 0, tzinfo=TZ), end),
+    ]
+
+
+def test_station_intervals_handle_overnight_and_24h():
+    start = datetime(2026, 11, 18, 20, 0, tzinfo=TZ)
+    end = start + timedelta(hours=24)
+    assert _station_intervals(_station(time(18), time(2)), start, end) == [
+        (start, datetime(2026, 11, 19, 2, 0, tzinfo=TZ)),
+        (datetime(2026, 11, 19, 18, 0, tzinfo=TZ), end),
+    ]
+    assert _station_intervals(_station(time(0), time(0), True), start, end) == [(start, end)]
+    # open == close nhưng không gắn cờ 24h: các ngày liền nhau được gộp thành một khoảng.
+    assert _station_intervals(_station(time(0), time(0)), start, end) == [(start, end)]
+
+
+def test_snapshot_sends_open_intervals_for_non_24h_station(monkeypatch):
+    cursor = SnapshotCursor()
+    original = cursor.execute
+
+    def execute(query, params=()):
+        original(query, params)
+        if "FROM charging_station" in " ".join(query.split()):
+            cursor.many = [{**cursor.many[0], "open_time": time(6), "close_time": time(22), "is_24h": False}]
+
+    cursor.execute = execute
+    snapshot = build_cluster_snapshot(cursor, 7, 42, snapshot_time=datetime(2026, 11, 18, 17, 7, tzinfo=TZ))
+    station = snapshot["stations"][0]
+    assert station["open_time"] is None and station["close_time"] is None
+    assert station["open_intervals"] == [
+        {"start_time": "2026-11-18T17:00:00+07:00", "end_time": "2026-11-18T22:00:00+07:00"},
+        {"start_time": "2026-11-19T06:00:00+07:00", "end_time": "2026-11-19T17:00:00+07:00"},
+    ]
+
+
+def test_snapshot_soc_pct_uses_eta_and_caps_at_100():
+    # 20% + 10 kWh lưới × 0,9 / 60 kWh = 35%.
+    assert snapshot_soc_pct(Decimal("20"), Decimal("10"), Decimal("60"), Decimal("0.9")) == pytest.approx(35)
+    assert snapshot_soc_pct(90, 100, 60, 0.9) == 100
+    assert snapshot_soc_pct(20, 0, 60, None) == 20
+    assert snapshot_soc_pct(None, 10, 60, 0.9) is None
+    assert snapshot_soc_pct(20, 10, 0, 0.9) is None
+
+
+def test_snapshot_sends_current_soc_and_eta():
+    cursor = SnapshotCursor()
+    original = cursor.execute
+
+    def execute(query, params=()):
+        original(query, params)
+        if "FROM charging_request cr" in " ".join(query.split()):
+            cursor.many = [{**cursor.many[0], "soc_now": Decimal("20"), "eta": Decimal("0.900")}]
+
+    cursor.execute = execute
+    snapshot = build_cluster_snapshot(cursor, 7, 42, snapshot_time=datetime(2026, 11, 18, 17, 7, tzinfo=TZ))
+    request = snapshot["requests"][0]
+    # 20% + 2,5 kWh × 0,9 / 60 kWh = 23,75%.
+    assert request["current_soc_pct"] == pytest.approx(23.75)
+    assert request["eta"] == pytest.approx(0.9)

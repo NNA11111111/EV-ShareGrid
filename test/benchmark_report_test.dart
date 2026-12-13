@@ -18,15 +18,13 @@ void main() {
         'data': report,
       });
 
-      expect(points.map((point) => point.milestone).toSet(), {
-        '100',
-        '500',
-        '1000',
-        '10000',
+      final milestones = report['milestones'] as List;
+      expect(milestones, hasLength(22));
+      expect(points.map((point) => point.scenarioName).toSet(), {
+        for (final milestone in milestones) milestone['name'] as String,
       });
       final tariffMetadata = report['tariffs'] as Map<String, dynamic>;
-      expect(tariffMetadata, hasLength(2));
-      expect(tariffMetadata.keys, contains('fixed_2000_vnd_kwh'));
+      expect(tariffMetadata.keys, unorderedEquals(['TOU', 'FLAT']));
       var offset = 0;
       for (final milestone in report['milestones'] as List) {
         final tariffs = milestone['tariffs'] as List;
@@ -57,10 +55,10 @@ void main() {
             expect(point.metrics.peakKw, kpi?['peak_power_kw']);
             expect(point.metrics.capViolations, kpi?['cap_violations']);
             final clusterResults = raw['cluster_results'] as Map;
-            expect(point.clusters.map((cluster) => cluster.id).toSet(), {
-              '1',
-              '2',
-            });
+            expect(
+              point.clusters.map((cluster) => cluster.id).toSet(),
+              clusterResults.keys.toSet(),
+            );
             for (final cluster in point.clusters) {
               final rawCluster = clusterResults[cluster.id];
               expect(cluster.actualAlgorithm, rawCluster['actual_algorithm']);
@@ -70,25 +68,22 @@ void main() {
                 rawCluster['fallback_reason'],
               );
             }
-            expect(point.llfThroughput, point.milestone == '10000');
+            expect(point.llfThroughput, isFalse);
           }
         }
       }
       expect(points, hasLength(offset));
-      final mixed = points.firstWhere(
-        (point) =>
-            point.milestone == '500' &&
-            point.tariff == 'fixed_2000_vnd_kwh' &&
-            point.requestedAlgorithm == 'MILP_MPC' &&
-            (point.variant == null || point.variant == 'DEFAULT'),
+      final legacy = points.where(
+        (point) => point.variant?.startsWith('LLF cũ') ?? false,
       );
-      expect(mixed.actualAlgorithms, ['LLF', 'MILP_MPC']);
-      expect(
-        mixed.clusters
-            .singleWhere((cluster) => cluster.id == '1')
-            .actualAlgorithm,
-        'LLF',
-      );
+      expect(legacy, hasLength(22 * 2));
+      expect(legacy.map((point) => point.requestedAlgorithm).toSet(), {'LLF'});
+      for (final point in points) {
+        expect(
+          point.clusters.map((cluster) => cluster.actualAlgorithm).toSet(),
+          point.actualAlgorithms.toSet(),
+        );
+      }
     },
   );
 

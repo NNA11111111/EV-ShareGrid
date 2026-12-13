@@ -111,4 +111,4 @@ def test_mark_read_hides_notifications_of_other_users(monkeypatch):
     response = client.patch("/api/v1/notifications/999/read")
 
     assert response.status_code == 404
-    assert response.json()["detail"] == "Notification not found"
+    assert response.json()["detail"]["code"] == "NOTIFICATION_NOT_FOUND"

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../data/api.dart';
+import '../../data/plates.dart';
 import '../../theme.dart';
 import '../../widgets/api_content.dart';
 import '../../widgets/common.dart';
@@ -50,7 +51,7 @@ class _GarageScreenState extends State<GarageScreen> {
         list = await _api.getVehicles();
       } catch (_) {
         // Fallback to getMe if getVehicles is unavailable
-        final me = await _api.getMe();
+        final me = await _api.refreshMe();
         list =
             (me['vehicles'] as List?)
                 ?.whereType<Map>()
@@ -74,7 +75,7 @@ class _GarageScreenState extends State<GarageScreen> {
     final id = (vehicle['vehicle_id'] as num).toInt();
     try {
       await _api.updateVehicle(id, isDefault: true);
-      await _api.getMe();
+      await _api.refreshMe();
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -123,7 +124,7 @@ class _GarageScreenState extends State<GarageScreen> {
 
     try {
       await _api.deleteVehicle(id);
-      await _api.getMe();
+      await _api.refreshMe();
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
@@ -162,7 +163,7 @@ class _GarageScreenState extends State<GarageScreen> {
               isDefault: isDefault,
             );
           }
-          await _api.getMe();
+          await _api.refreshMe();
           await _loadVehicles();
         },
       ),
@@ -278,6 +279,7 @@ class _GarageScreenState extends State<GarageScreen> {
                         if (vehicle['is_default'] != true) ...[
                           AppButton(
                             label: 'Đặt làm mặc định',
+                            expand: false,
                             kind: AppButtonKind.outline,
                             radius: 999,
                             fontSize: 12,
@@ -287,6 +289,7 @@ class _GarageScreenState extends State<GarageScreen> {
                         ],
                         AppButton(
                           label: 'Sửa',
+                          expand: false,
                           kind: AppButtonKind.ghost,
                           radius: 999,
                           fontSize: 12,
@@ -296,6 +299,7 @@ class _GarageScreenState extends State<GarageScreen> {
                         const Spacer(),
                         AppButton(
                           label: 'Xóa',
+                          expand: false,
                           kind: AppButtonKind.danger,
                           radius: 999,
                           fontSize: 12,
@@ -378,6 +382,13 @@ class _VehicleFormDialogState extends State<_VehicleFormDialog> {
   bool _saving = false;
   String? _errorMessage;
 
+  /// `vehicle_model.vehicle_type` of the chosen model (CAR / MOTORBIKE), so
+  /// the plate is checked with the same rule as the backend (ticket 14).
+  String? get _vehicleType => widget.models
+      .where((model) => model['model_id'] == _selectedModelId)
+      .firstOrNull?['vehicle_type']
+      ?.toString();
+
   @override
   void initState() {
     super.initState();
@@ -417,7 +428,8 @@ class _VehicleFormDialogState extends State<_VehicleFormDialog> {
     try {
       await widget.onSave(
         _selectedModelId!,
-        _plateCtrl.text.trim().toUpperCase(),
+        normalizePlate(_plateCtrl.text, _vehicleType) ??
+            _plateCtrl.text.trim().toUpperCase(),
         _nickCtrl.text.trim().isEmpty ? null : _nickCtrl.text.trim(),
         _isDefault,
       );
@@ -463,6 +475,7 @@ class _VehicleFormDialogState extends State<_VehicleFormDialog> {
               ],
               DropdownButtonFormField<int>(
                 initialValue: _selectedModelId,
+                isExpanded: true,
                 decoration: const InputDecoration(
                   labelText: 'Mẫu xe',
                   prefixIcon: Icon(Icons.electric_car),
@@ -483,18 +496,16 @@ class _VehicleFormDialogState extends State<_VehicleFormDialog> {
               const Gap(12),
               TextFormField(
                 controller: _plateCtrl,
-                decoration: const InputDecoration(
+                decoration: InputDecoration(
                   labelText: 'Biển số xe',
-                  hintText: 'Ví dụ: 43A-123.45',
-                  prefixIcon: Icon(Icons.badge_outlined),
+                  hintText: _vehicleType == 'MOTORBIKE'
+                      ? 'Ví dụ: 43-B1 123.45'
+                      : 'Ví dụ: 43A-123.45',
+                  prefixIcon: const Icon(Icons.badge_outlined),
+                  errorMaxLines: 3,
                 ),
                 textCapitalization: TextCapitalization.characters,
-                validator: (val) {
-                  if (val == null || val.trim().isEmpty) {
-                    return 'Vui lòng nhập biển số xe';
-                  }
-                  return null;
-                },
+                validator: (val) => plateError(val ?? '', _vehicleType),
               ),
               const Gap(12),
               TextFormField(
@@ -525,6 +536,7 @@ class _VehicleFormDialogState extends State<_VehicleFormDialog> {
           label: _saving
               ? 'Đang lưu…'
               : (isEditing ? 'Lưu thay đổi' : 'Thêm xe'),
+          expand: false,
           radius: 999,
           fontSize: 13,
           onPressed: _saving ? null : _submit,

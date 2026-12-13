@@ -11,12 +11,10 @@ lib/
   theme.dart                # màu (Blue 600, Sky 200/100, Navy…), font, kiểu glass
   data/
     models.dart             # model dữ liệu (trạm, cổng, xe, lịch, run…)
-    mock_data.dart          # dữ liệu mẫu có nhãn Mô phỏng (chưa nối backend)
   widgets/
     common.dart             # nút, pill, thẻ, KPI, section…
     glass.dart              # thanh tab nổi kiểu liquid glass, thanh hành động đáy
     charts.dart             # biểu đồ CustomPainter (biểu giá, Gantt 15', đường, cột)
-    danang_map.dart         # bản đồ Đà Nẵng vẽ tay kiểu Google Maps
     mobile_frame.dart       # khung điện thoại khi mở app USER trên màn rộng
     web_shell.dart          # khung sidebar cho cổng HOST và ADMIN
   screens/

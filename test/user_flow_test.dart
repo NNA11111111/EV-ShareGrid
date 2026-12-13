@@ -114,11 +114,12 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('Trạm 24'), findsOneWidget);
-    await tester.tap(find.text('Đặt lịch sạc'));
+    await tester.tap(find.text('Sạc ngay: rời lúc, cần %'));
     await tester.pumpAndSettle();
 
     final booking = tester.widget<BookingScreen>(find.byType(BookingScreen));
     expect(booking.stationId, 24);
+    expect(booking.quick, isTrue);
     expect(find.text('Trạm 24'), findsOneWidget);
     expect(paths.where((path) => path == '/api/v1/stations/24'), hasLength(2));
     expect(paths, isNot(contains('/api/v1/stations/23')));

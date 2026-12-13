@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import 'package:latlong2/latlong.dart';
 
 import '../../data/api.dart';
+import '../../data/charging_time.dart';
 import '../../theme.dart';
 import '../../widgets/api_content.dart';
 import '../../widgets/common.dart';
@@ -18,29 +19,59 @@ class MapScreen extends StatefulWidget {
   State<MapScreen> createState() => _MapScreenState();
 }
 
+/// Whether [station] (`is_24h`, `open_time`, `close_time` as "HH:MM" or
+/// "HH:MM:SS") is open at [instant], in Vietnam time. A window whose close
+/// is not after its open runs past midnight. Unknown hours count as open.
+bool stationOpenAt(Map<String, dynamic> station, DateTime instant) {
+  if (station['is_24h'] == true) return true;
+  int? minutes(Object? value) {
+    final parts = value?.toString().split(':') ?? const [];
+    if (parts.length < 2) return null;
+    final hour = int.tryParse(parts[0]);
+    final minute = int.tryParse(parts[1]);
+    return hour == null || minute == null ? null : hour * 60 + minute;
+  }
+
+  final open = minutes(station['open_time']);
+  final close = minutes(station['close_time']);
+  if (open == null || close == null) return true;
+  final wall = vietnamWallTime(instant);
+  final now = wall.hour * 60 + wall.minute;
+  return open < close ? now >= open && now < close : now >= open || now < close;
+}
+
 class _MapScreenState extends State<MapScreen> {
+  /// Gốc tính khoảng cách khi chưa có GPS: trung tâm Đà Nẵng.
   static const _centerLat = 16.0544;
   static const _centerLng = 108.2022;
-  static const _radiusKm = 25.0;
+  static const _radiiKm = [2, 5, 10, 25];
+  static const _connectors = ['CCS2', 'Type2', 'CHAdeMO', 'AC_HOME'];
 
   ApiClient get _api => widget.client ?? apiClient;
-  late var _catalog = _api.getStations();
-  Future<List<Map<String, dynamic>>>? _nearby;
-  bool _activeOnly = false;
+  late var _stations = _load();
+  bool _activeOnly = true;
+  bool _openNow = false;
+  String? _vehicleType;
+  String? _connector;
+  int? _radiusKm;
   String _query = '';
   Map<String, dynamic>? _selectedStation;
 
-  void _setNearby(bool enabled) {
-    setState(() {
-      _nearby = enabled
-          ? _api.getStations(
-              lat: _centerLat,
-              lng: _centerLng,
-              radiusKm: _radiusKm,
-            )
-          : null;
-    });
-  }
+  /// Filters go to the server (so `free_ports` counts only the chosen
+  /// connector) and are re-applied in [_matches] on the returned rows.
+  Future<List<Map<String, dynamic>>> _load() => _api.getStations(
+    lat: _radiusKm == null ? null : _centerLat,
+    lng: _radiusKm == null ? null : _centerLng,
+    radiusKm: (_radiusKm ?? 25).toDouble(),
+    connectorType: _connector,
+    vehicleType: _vehicleType,
+  );
+
+  void _reload(VoidCallback change) => setState(() {
+    change();
+    _selectedStation = null;
+    _stations = _load();
+  });
 
   bool _located(Map<String, dynamic> station) {
     final lat = station['lat'];
@@ -48,174 +79,254 @@ class _MapScreenState extends State<MapScreen> {
     return lat is num && lng is num && lat.abs() <= 90 && lng.abs() <= 180;
   }
 
-  bool _matches(Map<String, dynamic> station) =>
-      _located(station) &&
-      (_nearby == null || station['distance_km'] is num) &&
-      (!_activeOnly || station['status'] == 'ACTIVE') &&
-      '${station['name']} ${station['address']}'.toLowerCase().contains(_query);
+  bool _matches(Map<String, dynamic> station, DateTime now) {
+    final connectors = station['connector_types'];
+    final vehicleType = station['supported_vehicle_type']?.toString() ?? 'ALL';
+    final distance = station['distance_km'];
+    return _located(station) &&
+        (!_activeOnly || station['status'] == 'ACTIVE') &&
+        (_vehicleType == null ||
+            vehicleType == 'ALL' ||
+            vehicleType == _vehicleType) &&
+        (_connector == null ||
+            connectors is! List ||
+            connectors.contains(_connector)) &&
+        (_radiusKm == null || (distance is num && distance <= _radiusKm!)) &&
+        (!_openNow || stationOpenAt(station, now)) &&
+        '${station['name']} ${station['address']}'.toLowerCase().contains(
+          _query,
+        );
+  }
+
+  Widget _choice(
+    String key,
+    String label, {
+    required bool selected,
+    required VoidCallback onTap,
+  }) => FilterChip(
+    key: ValueKey(key),
+    label: Text(label),
+    selected: selected,
+    showCheckmark: false,
+    onSelected: (_) => onTap(),
+  );
+
+  Widget _chipRow(List<Widget> chips) =>
+      Wrap(spacing: 6, runSpacing: 6, children: chips);
+
+  Widget _filters() => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      _chipRow([
+        for (final (type, label) in [
+          (null, 'Mọi loại xe'),
+          ('CAR', 'Ô tô'),
+          ('MOTORBIKE', 'Xe máy'),
+        ])
+          _choice(
+            'filter-vehicle-${type ?? 'ALL'}',
+            label,
+            selected: _vehicleType == type,
+            onTap: () => _reload(() => _vehicleType = type),
+          ),
+      ]),
+      const Gap(6),
+      _chipRow([
+        for (final connector in [null, ..._connectors])
+          _choice(
+            'filter-connector-${connector ?? 'ALL'}',
+            connector ?? 'Mọi đầu nối',
+            selected: _connector == connector,
+            onTap: () => _reload(() => _connector = connector),
+          ),
+      ]),
+      const Gap(6),
+      _chipRow([
+        for (final radius in [null, ..._radiiKm])
+          _choice(
+            'filter-distance-${radius ?? 'ALL'}',
+            radius == null ? 'Mọi khoảng cách' : '≤ $radius km',
+            selected: _radiusKm == radius,
+            onTap: () => _reload(() => _radiusKm = radius),
+          ),
+      ]),
+      const Gap(6),
+      _chipRow([
+        FilterChip(
+          key: const ValueKey('filter-open-now'),
+          label: const Text('Đang mở cửa'),
+          selected: _openNow,
+          onSelected: (value) => setState(() => _openNow = value),
+        ),
+        FilterChip(
+          key: const ValueKey('filter-active'),
+          label: const Text('Đang hoạt động'),
+          selected: _activeOnly,
+          onSelected: (value) => setState(() => _activeOnly = value),
+        ),
+      ]),
+      if (_radiusKm != null) ...[
+        const Gap(6),
+        MutedText(
+          'Khoảng cách tính từ trung tâm Đà Nẵng (chưa dùng định vị GPS).',
+          size: 12,
+        ),
+      ],
+    ],
+  );
+
+  /// "2/4 cổng trống · 2.700 đ/kWh · phí dịch vụ 10.000 đ"; parts the server
+  /// did not send are left out.
+  static String _summary(Map<String, dynamic> station) {
+    final free = station['free_ports'];
+    final total = station['port_count'];
+    final price = station['current_price_vnd'];
+    final fee = station['service_fee_vnd'];
+    final distance = station['distance_km'];
+    return [
+      if (free is num && total is num) '$free/$total cổng trống',
+      if (price is num) '${vnInt(price)} đ/kWh',
+      if (fee is num) 'phí dịch vụ ${vnInt(fee)} đ',
+      if (distance is num) '${vnDec(distance, 1)} km',
+    ].join(' · ');
+  }
 
   @override
-  Widget build(
-    BuildContext context,
-  ) => FutureBuilder<List<Map<String, dynamic>>>(
-    future: _catalog,
-    builder: (context, catalog) {
-      final total = catalog.data;
-      return UserScaffold(
-        tab: UserTab.map,
-        showSimulationTag: false,
-        children: [
-          MobileHeader(
-            title: 'Bản đồ trạm sạc',
-            onBack: () => context.go('/home'),
-          ),
-          if (total != null)
-            MutedText(
-              '${total.where((station) => station['status'] == 'ACTIVE').length}/${total.length} trạm đang hoạt động',
-            ),
-          TextField(
-            decoration: const InputDecoration(
-              labelText: 'Tìm trạm theo tên hoặc địa chỉ',
-              prefixIcon: Icon(Icons.search),
-            ),
-            onChanged: (value) =>
-                setState(() => _query = value.trim().toLowerCase()),
-          ),
-          Wrap(
-            spacing: 8,
+  Widget build(BuildContext context) => UserScaffold(
+    tab: UserTab.map,
+    showSimulationTag: false,
+    children: [
+      MobileHeader(title: 'Bản đồ trạm sạc', onBack: () => context.go('/home')),
+      TextField(
+        decoration: const InputDecoration(
+          labelText: 'Tìm trạm theo tên hoặc địa chỉ',
+          prefixIcon: Icon(Icons.search),
+        ),
+        onChanged: (value) =>
+            setState(() => _query = value.trim().toLowerCase()),
+      ),
+      _filters(),
+      FutureBuilder<List<Map<String, dynamic>>>(
+        future: _stations,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState == ConnectionState.waiting) {
+            return const LinearProgressIndicator();
+          }
+          if (snapshot.hasError) {
+            return ApiErrorCard(
+              error: snapshot.error!,
+              onRetry: () => _reload(() {}),
+            );
+          }
+          final now = DateTime.now();
+          final stations = (snapshot.data ?? const [])
+              .where((station) => _matches(station, now))
+              .toList();
+          if (stations.isEmpty) {
+            return const AppCard(
+              child: MutedText('Không tìm thấy trạm phù hợp bộ lọc.'),
+            );
+          }
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              FilterChip(
-                label: const Text('Đang hoạt động'),
-                selected: _activeOnly,
-                onSelected: (value) => setState(() => _activeOnly = value),
+              OsmStationMap(
+                stations: stations,
+                selectedStation: _selectedStation,
+                onSelectStation: (station) {
+                  setState(() => _selectedStation = station);
+                },
               ),
-              FilterChip(
-                label: const Text('Trong 25 km từ trung tâm Đà Nẵng'),
-                selected: _nearby != null,
-                onSelected: _setNearby,
-              ),
-            ],
-          ),
-          FutureBuilder<List<Map<String, dynamic>>>(
-            future: _nearby ?? _catalog,
-            builder: (context, snapshot) {
-              if (snapshot.connectionState == ConnectionState.waiting) {
-                return const LinearProgressIndicator();
-              }
-              if (snapshot.hasError) {
-                return ApiErrorCard(
-                  error: snapshot.error!,
-                  onRetry: _nearby != null
-                      ? () => _setNearby(true)
-                      : () => setState(() => _catalog = _api.getStations()),
-                );
-              }
-              final stations = (snapshot.data ?? const [])
-                  .where(_matches)
-                  .toList();
-              if (stations.isEmpty) {
-                return const AppCard(
-                  child: MutedText('Không tìm thấy trạm có tọa độ phù hợp.'),
-                );
-              }
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  OsmStationMap(
-                    stations: stations,
-                    selectedStation: _selectedStation,
-                    onSelectStation: (station) {
-                      setState(() => _selectedStation = station);
-                    },
-                  ),
-                  if (_selectedStation != null) ...[
-                    const Gap(8),
-                    AppCard(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+              if (_selectedStation != null) ...[
+                const Gap(8),
+                AppCard(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
                         children: [
-                          Row(
-                            children: [
-                              Expanded(
-                                child: BoldText(
-                                  _selectedStation!['name']?.toString() ??
-                                      'Trạm sạc',
-                                  size: 15,
-                                  maxLines: 1,
-                                ),
-                              ),
-                              IconButton(
-                                icon: const Icon(Icons.close, size: 18),
-                                onPressed: () =>
-                                    setState(() => _selectedStation = null),
-                                visualDensity: VisualDensity.compact,
-                                padding: EdgeInsets.zero,
-                              ),
-                            ],
+                          Expanded(
+                            child: BoldText(
+                              _selectedStation!['name']?.toString() ??
+                                  'Trạm sạc',
+                              size: 15,
+                              maxLines: 1,
+                            ),
                           ),
-                          const Gap(4),
-                          MutedText(
-                            _selectedStation!['address']?.toString() ?? '—',
-                            size: 12,
-                          ),
-                          const Gap(8),
-                          Row(
-                            children: [
-                              _selectedStation!['status'] == 'ACTIVE'
-                                  ? Pill.success('Đang hoạt động')
-                                  : const Pill('Chưa mở'),
-                              if (_selectedStation!['distance_km'] is num) ...[
-                                const Gap(8),
-                                MutedText(
-                                  'Cách ${(_selectedStation!['distance_km'] as num).toStringAsFixed(1)} km',
-                                  size: 12,
-                                ),
-                              ],
-                              const Spacer(),
-                              AppButton(
-                                label: 'Xem chi tiết',
-                                radius: 999,
-                                fontSize: 12,
-                                onPressed: () => context.go(
-                                  '/station/${_selectedStation!['station_id']}',
-                                ),
-                              ),
-                            ],
+                          IconButton(
+                            icon: const Icon(Icons.close, size: 18),
+                            onPressed: () =>
+                                setState(() => _selectedStation = null),
+                            visualDensity: VisualDensity.compact,
+                            padding: EdgeInsets.zero,
                           ),
                         ],
                       ),
-                    ),
-                  ],
-                  const Gap(8),
-                  MutedText(
-                    '${stations.length} trạm trên bản đồ · bấm vào điểm để xem nhanh',
-                    size: 12,
+                      const Gap(4),
+                      MutedText(
+                        _selectedStation!['address']?.toString() ?? '—',
+                        size: 12,
+                      ),
+                      const Gap(8),
+                      Row(
+                        children: [
+                          _selectedStation!['status'] == 'ACTIVE'
+                              ? Pill.success('Đang hoạt động')
+                              : const Pill('Chưa mở'),
+                          if (_selectedStation!['distance_km'] is num) ...[
+                            const Gap(8),
+                            MutedText(
+                              'Cách ${(_selectedStation!['distance_km'] as num).toStringAsFixed(1)} km',
+                              size: 12,
+                            ),
+                          ],
+                          const Spacer(),
+                          AppButton(
+                            label: 'Xem chi tiết',
+                            radius: 999,
+                            fontSize: 12,
+                            onPressed: () => context.go(
+                              '/station/${_selectedStation!['station_id']}',
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
-                  for (final station in stations)
-                    ListTile(
-                      contentPadding: EdgeInsets.zero,
-                      leading: const IconBox(AppIcons.station, size: 36),
-                      title: BoldText(
-                        station['name']?.toString() ?? 'Trạm sạc',
-                      ),
-                      subtitle: MutedText(
-                        station['address']?.toString() ?? '—',
-                      ),
-                      trailing: station['status'] == 'ACTIVE'
-                          ? Pill.success('Hoạt động')
-                          : const Pill('Chưa mở'),
-                      onTap: () {
-                        setState(() => _selectedStation = station);
-                        context.go('/station/${station['station_id']}');
-                      },
-                    ),
-                ],
-              );
-            },
-          ),
-        ],
-      );
-    },
+                ),
+              ],
+              const Gap(8),
+              MutedText(
+                '${stations.length} trạm trên bản đồ · bấm vào điểm để xem nhanh',
+                size: 12,
+              ),
+              for (final station in stations)
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const IconBox(AppIcons.station, size: 36),
+                  title: BoldText(station['name']?.toString() ?? 'Trạm sạc'),
+                  subtitle: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      MutedText(station['address']?.toString() ?? '—'),
+                      if (_summary(station) case final line
+                          when line.isNotEmpty)
+                        MutedText(line, size: 12),
+                    ],
+                  ),
+                  trailing: station['status'] == 'ACTIVE'
+                      ? Pill.success('Hoạt động')
+                      : const Pill('Chưa mở'),
+                  onTap: () {
+                    setState(() => _selectedStation = station);
+                    context.go('/station/${station['station_id']}');
+                  },
+                ),
+            ],
+          );
+        },
+      ),
+    ],
   );
 }
 

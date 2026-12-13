@@ -1,10 +1,9 @@
 """API HTTP cho lập lịch, so sánh thuật toán và dự báo lượt xe."""
 
-import subprocess
-from typing import Any, Awaitable, Callable
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Awaitable, Callable
 import importlib.util
 import logging
-import sys
 from pathlib import Path
 from statistics import fmean, pstdev
 from time import perf_counter
@@ -15,21 +14,34 @@ from fastapi.responses import JSONResponse
 
 from .baselines import solve_llf
 from .schemas import (BenchmarkRequest, BenchmarkResponse, BenchmarkRun, BenchmarkSummary,
-                      FallbackReason, ForecastRequest, ForecastResponse, KPI, OptimizeRequest,
+                      FallbackReason, FeasibilityRequest, FeasibilityResponse, ForecastRequest, ForecastResponse, ForecastTrainRequest,
+                      ForecastTrainResponse, KPI, OptimizeRequest,
                       OptimizeResponse, SolverStatus)
 from .optimizer_milp import BENCHMARK_SEED
+from . import settings
 from .settings import (
     WORKERS,
+    SOLVER_PROCESSES,
     DEFAULT_TIME_BUDGET_MS,
     LARGE_SCENARIO_TIME_BUDGET_MS,
     SMALL_SCENARIO_REQUEST_LIMIT,
     DECOMPOSE_THRESHOLD,
     LOG_LEVEL,
 )
-from .service import ENGINES, evaluate, failure
+from .service import ENGINES, annotate_fallback, evaluate, failure
+from .worker_pool import get_pool
 
 VERSION = "0.1.0"
-app = FastAPI(title="EV ShareGrid AI Engine",version=VERSION)
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    """Khởi động sẵn pool tiến trình giải khi chạy bằng uvicorn."""
+    get_pool(SOLVER_PROCESSES)
+    yield
+
+
+app = FastAPI(title="EV ShareGrid AI Engine",version=VERSION,lifespan=lifespan)
 LOG = logging.getLogger("uvicorn.error")
 LOG.setLevel(5 if LOG_LEVEL == 'trace' else LOG_LEVEL.upper())
 SCENARIOS = Path(__file__).parent/"data"/"scenarios"
@@ -61,46 +73,51 @@ async def unexpected(request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse({"detail":"Lỗi xử lý nội bộ","request_id":getattr(request.state,"request_id",None)},500)
 
 
+def _elapsed(start: float) -> float:
+    return (perf_counter()-start)*1000
+
+
 @app.post("/ai/optimize",response_model=OptimizeResponse)
 def optimize(body: OptimizeRequest, request: Request) -> OptimizeResponse:
-    """Tách solver sang tiến trình riêng và dừng hẳn khi hết hạn."""
+    """Giải trong pool tiến trình nạp sẵn; quá hạn thì kill worker đó và trả LLF.
+
+    solve_ms trả về là tổng thời gian thực của handler (gồm chờ worker, LLF dự phòng),
+    stage_ms ghi riêng từng phần để không báo 2 ms khi thực tế đã chờ hơn 10 s.
+    """
     request.state.cluster_id, request.state.input_version = body.cluster_id, body.input_version
     start = perf_counter()
     deadline = start + body.time_budget_ms / 1000 + 0.5
     try:
-        payload = b'{"snapshot":' + body.model_dump_json().encode("utf8") + b'}'
-        with subprocess.Popen(
-            [sys.executable, "-m", "ai_engine.service", SOLVER_ENTRY],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        ) as process:
-            try:
-                raw, _ = process.communicate(payload, timeout=max(0, deadline-perf_counter()))
-            except BaseException:
-                process.kill()
-                process.communicate()
-                raise
-            if process.returncode:
-                raise RuntimeError(f"Worker kết thúc với mã {process.returncode}")
+        raw = get_pool(SOLVER_PROCESSES).run(SOLVER_ENTRY, body.model_dump_json().encode("utf8"),
+                                             timeout=deadline-perf_counter())
         result = OptimizeResponse.model_validate_json(raw)
         if perf_counter() > deadline:
             raise TimeoutError("Hết thời gian trả kết quả")
-        return result
-    except (TimeoutError, subprocess.TimeoutExpired):
+        total = _elapsed(start)
+        return result.model_copy(update={"solve_ms": total, "stage_ms": {
+            **result.stage_ms, "worker": result.solve_ms, "dispatch": max(0.0, total-result.solve_ms)}})
+    except TimeoutError:
+        waited = _elapsed(start)
         LOG.warning("request_id=%s worker optimize hết thời gian, thử LLF", request.state.request_id)
         try:
+            mark = perf_counter()
             result = evaluate(body, solve_llf)
             if result.status != SolverStatus.ERROR:
+                reason = FallbackReason.TIME_BUDGET_EXHAUSTED
                 return result.model_copy(update={
                     "status": SolverStatus.FALLBACK,
-                    "fallback_reason": FallbackReason.TIME_BUDGET_EXHAUSTED,
+                    "fallback_reason": reason,
+                    "request_results": annotate_fallback(result.request_results, reason),
+                    "solve_ms": _elapsed(start),
+                    "stage_ms": {"worker_timeout": waited, "fallback_llf": _elapsed(mark)},
                 })
             LOG.warning("request_id=%s LLF không tạo được lịch hợp lệ", request.state.request_id)
         except Exception:
             LOG.exception("request_id=%s LLF thất bại sau khi worker hết thời gian", request.state.request_id)
-        return failure((perf_counter()-start)*1000, FallbackReason.TIME_BUDGET_EXHAUSTED)
+        return failure(_elapsed(start), FallbackReason.TIME_BUDGET_EXHAUSTED, {"worker_timeout": waited})
     except Exception as exc:
         LOG.warning("request_id=%s optimize thất bại: %s",request.state.request_id,type(exc).__name__)
-        return failure((perf_counter()-start)*1000)
+        return failure(_elapsed(start))
 
 
 @app.post("/ai/benchmark",response_model=BenchmarkResponse)
@@ -118,9 +135,6 @@ def benchmark(body: BenchmarkRequest,request: Request) -> BenchmarkResponse:
     runs=[]
     summaries=[]
     for alg in body.algorithms:
-        if alg not in ENGINES:
-            summaries.append(BenchmarkSummary(algorithm=alg,status="NOT_IMPLEMENTED",actual_algorithms=[]))
-            continue
         batch=[]
         for i in range(body.repeats):
             token=BENCHMARK_SEED.set(body.seed)
@@ -150,12 +164,38 @@ def benchmark(body: BenchmarkRequest,request: Request) -> BenchmarkResponse:
                              results=runs,summary=summaries)
 
 
+@app.post("/ai/feasibility",response_model=FeasibilityResponse)
+def feasibility_api(body: FeasibilityRequest,request: Request) -> FeasibilityResponse:
+    """Ước lượng nhanh bằng LLF số kWh xe mới nhận được từ phần công suất còn dư, kèm 2–3 phương án.
+
+    Không ghi lịch; Backend gọi đồng bộ khi đặt lịch với timeout ngắn, lỗi thì vẫn nhận đơn.
+    """
+    from .feasibility import check_feasibility
+    request.state.cluster_id,request.state.input_version=body.snapshot.cluster_id,body.snapshot.input_version
+    try:
+        return check_feasibility(body)
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from exc
+
+
 @app.post("/ai/forecast",response_model=ForecastResponse)
 def forecast_api(body: ForecastRequest,request: Request) -> ForecastResponse:
     """Trả số lượt dự báo, mô hình thực tế và sai số đã đo."""
     from .forecast import forecast
     request.state.cluster_id=body.cluster_id
     return ForecastResponse.model_validate(forecast(body.cluster_id,body.history,body.horizon_hours,body.model))
+
+
+@app.post("/ai/forecast/train",response_model=ForecastTrainResponse)
+def forecast_train_api(body: ForecastTrainRequest,request: Request) -> ForecastTrainResponse:
+    """Huấn luyện lại Hourly Mean + các model yêu cầu, lưu artifact và trả MAE/RMSE."""
+    from .forecast import train_many
+    request.state.cluster_id=body.cluster_id
+    try:
+        result=train_many(body.history,body.cluster_id,[m.value for m in body.models],seed=body.seed)
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from exc
+    return ForecastTrainResponse.model_validate(result)
 
 
 @app.get("/health")
@@ -167,6 +207,8 @@ def health() -> dict[str, Any]:
         for backend,name in (("SCIP","MILP_MPC"),("GLOP","LP_MPC")):
             if pywraplp.Solver.CreateSolver(backend) is not None:
                 names.append(name)
+        if {"MILP_MPC","LP_MPC"} <= set(names):
+            names.append("MASTER_LP")
     except (ImportError,OSError):
         pass
     models=["HOURLY_MEAN"]
@@ -174,7 +216,11 @@ def health() -> dict[str, Any]:
         if importlib.util.find_spec(module):
             models.append(name)
     return dict(version=VERSION,algorithms=names,forecast_models=models, workers=WORKERS,
+                solver_processes=SOLVER_PROCESSES,
                 default_time_budget_ms=DEFAULT_TIME_BUDGET_MS,
                 large_scenario_time_budget_ms=LARGE_SCENARIO_TIME_BUDGET_MS,
                 small_scenario_request_limit=SMALL_SCENARIO_REQUEST_LIMIT,
-                decompose_threshold=DECOMPOSE_THRESHOLD)
+                decompose_threshold=DECOMPOSE_THRESHOLD,
+                feasibility_time_budget_ms=settings.FEASIBILITY_TIME_BUDGET_MS,
+                mpc_block_minutes=settings.MPC_BLOCK_MINUTES,
+                mpc_fine_hours=settings.MPC_FINE_HOURS)

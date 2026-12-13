@@ -6,7 +6,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$services = @('postgres', 'ai-engine', 'backend', 'catalog-seed')
+# worker giải hàng đợi optimization_job: thiếu nó thì POST /requests nhận 202 nhưng job đứng QUEUED.
+$services = @('postgres', 'ai-engine', 'backend', 'catalog-seed', 'worker')
 $secretValues = @()
 
 function Invoke-DemoDocker {
@@ -86,7 +87,7 @@ try {
 
     $up = @('compose', '--progress', 'plain', 'up', '-d', '--wait', '--wait-timeout', '180')
     if (-not $SkipBuild) { $up += '--build' }
-    Write-Host 'Khởi động PostgreSQL, AI Engine, backend và nạp catalog. Đợi dịch vụ sẵn sàng tối đa 180 giây sau khi build...'
+    Write-Host 'Khởi động PostgreSQL, AI Engine, backend, worker và nạp catalog. Đợi dịch vụ sẵn sàng tối đa 180 giây sau khi build...'
     if ((Invoke-DemoDocker -Arguments ($up + $services) -Stream) -ne 0) {
         Show-DemoDiagnostics
         throw 'Compose không khởi động được đầy đủ dịch vụ hoặc đã hết thời gian chờ.'
@@ -110,6 +111,10 @@ try {
             $failed += $service
         }
     }
+    $worker = @($containers | Where-Object Service -eq 'worker')
+    if ($worker.Count -lt 1 -or $worker[0].State -ne 'running') {
+        $failed += 'worker'
+    }
     $seed = @($containers | Where-Object Service -eq 'catalog-seed')
     if ($seed.Count -ne 1 -or $seed[0].State -ne 'exited' -or "$($seed[0].ExitCode)" -ne '0') {
         $failed += 'catalog-seed'
@@ -118,7 +123,7 @@ try {
         Show-DemoDiagnostics -FailedServices $failed
         throw "Dịch vụ chưa sẵn sàng: $($failed -join ', ')."
     }
-    Write-Host 'PostgreSQL, AI Engine và backend đã healthy. Catalog đã nạp xong (mã thoát 0).'
+    Write-Host 'PostgreSQL, AI Engine và backend đã healthy, worker đang chạy. Catalog đã nạp xong (mã thoát 0).'
 
     $binding = Invoke-DemoDocker -Arguments @('compose', 'port', 'backend', [string] $targets[0])
     $hostPorts = @($binding.Lines | ForEach-Object {

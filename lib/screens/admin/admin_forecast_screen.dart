@@ -22,6 +22,7 @@ class _AdminForecastScreenState extends PortalRowsState<AdminForecastScreen> {
   String _model = 'BEST';
   bool _running = false;
   PortalRow? _forecast;
+  PortalRow? _training;
   Object? _error;
   int? _ms;
 
@@ -50,6 +51,35 @@ class _AdminForecastScreenState extends PortalRowsState<AdminForecastScreen> {
     }
   }
 
+  Future<void> _train(int id) async {
+    if (_running) return;
+    setState(() {
+      _running = true;
+      _training = null;
+      _error = null;
+    });
+    try {
+      final result = await _api.trainForecast(id);
+      if (mounted) setState(() => _training = result);
+    } catch (error) {
+      if (mounted) setState(() => _error = error);
+    } finally {
+      if (mounted) setState(() => _running = false);
+    }
+  }
+
+  static String _num(Object? value) =>
+      value is num ? value.toStringAsFixed(2).replaceAll('.', ',') : '—';
+
+  static String _metrics(Object? metrics) {
+    if (metrics is! Map) return 'Chưa có sai số holdout';
+    return 'MAE ${_num(metrics['mae'])} · RMSE ${_num(metrics['rmse'])} lượt/giờ';
+  }
+
+  static String _label(Object? label) => label == 'SIMULATED'
+      ? 'Nhãn: Dự báo · dữ liệu Mô phỏng'
+      : 'Nhãn: Dự báo · từ lượt check-in thực tế';
+
   String _time(Object? value) {
     final time = DateTime.tryParse(value?.toString() ?? '');
     return time == null
@@ -65,9 +95,12 @@ class _AdminForecastScreenState extends PortalRowsState<AdminForecastScreen> {
       route: '/admin/forecast',
       title: 'Dự báo nhu cầu sạc',
       eyebrow: 'Quản trị',
-      simulationLabel: null,
+      simulationLabel: 'Mô phỏng',
       children: [
-        const MutedText('Dự báo 24 giờ theo lịch sử check-in của cụm.'),
+        const MutedText(
+          'Mô phỏng: dự báo số lượt sạc 24 giờ theo lịch sử check-in của '
+          'cụm. Không dùng để điều khiển công suất.',
+        ),
         dataPane((rows) {
           if (rows.isEmpty) {
             return const AppCard(child: MutedText('Chưa có cụm điều phối.'));
@@ -112,10 +145,20 @@ class _AdminForecastScreenState extends PortalRowsState<AdminForecastScreen> {
                       : (value) => setState(() => _model = value!),
                 ),
                 const Gap(12),
-                WebBtn(
-                  _running ? 'Đang chạy…' : 'Chạy dự báo AI',
-                  primary: true,
-                  onTap: _running ? null : () => _run(id),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    WebBtn(
+                      _running ? 'Đang chạy…' : 'Chạy dự báo AI',
+                      primary: true,
+                      onTap: _running ? null : () => _run(id),
+                    ),
+                    WebBtn(
+                      'Huấn luyện lại mô hình',
+                      onTap: _running ? null : () => _train(id),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -123,6 +166,26 @@ class _AdminForecastScreenState extends PortalRowsState<AdminForecastScreen> {
         }),
         if (_running) const LinearProgressIndicator(),
         if (_error != null) ApiErrorCard(error: _error!),
+        if (_training != null)
+          AppCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                BoldText(
+                  'Đã huấn luyện ${_training!['trained_hours']} giờ lịch sử · Tốt nhất ${_training!['best_model']}',
+                ),
+                MutedText(_label(_training!['data_label'])),
+                for (final row in portalRows(_training!['results']))
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: BoldText(
+                      '${row['requested_model']} → ${row['model']}',
+                    ),
+                    trailing: MutedText(_metrics(row['metrics'])),
+                  ),
+              ],
+            ),
+          ),
         if (forecast != null)
           AppCard(
             child: Column(
@@ -131,6 +194,8 @@ class _AdminForecastScreenState extends PortalRowsState<AdminForecastScreen> {
                 BoldText(
                   'Cụm #${forecast['cluster_id']} · Mô hình thực tế ${forecast['model']} · $_ms ms',
                 ),
+                MutedText(_label(forecast['data_label'])),
+                MutedText(_metrics(forecast['metrics'])),
                 for (final warning
                     in (forecast['warnings'] as List? ?? const []))
                   InfoNote(warning.toString(), warn: true),

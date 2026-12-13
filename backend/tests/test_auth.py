@@ -44,6 +44,8 @@ class AuthCursor:
         self.many = []
         if "FROM app_user" in normalized:
             self.one = dict(ACTIVE_USER)
+        elif normalized.startswith("UPDATE app_user SET password_hash"):
+            pass
         elif "FROM vehicle v" in normalized:
             self.many = [dict(VEHICLE)]
         else:
@@ -143,11 +145,13 @@ def test_bad_password_and_unsigned_role_header_are_rejected(monkeypatch):
     no_token_response = client.get("/api/v1/auth/me", headers={"X-User-Role": "ADMIN"})
 
     assert login_response.status_code == 401
-    assert login_response.json()["detail"] == "Invalid email or password"
+    assert login_response.json()["detail"]["code"] == "INVALID_CREDENTIALS"
+    assert login_response.json()["detail"]["message"] == "Email hoặc mật khẩu không đúng."
     assert no_token_response.status_code == 401
 
 
 def test_development_bypass_requires_explicit_environment_setting(monkeypatch):
+    monkeypatch.setenv("ENV", "development")
     monkeypatch.setenv("DEV_AUTH_BYPASS", "1")
     monkeypatch.setenv("DEV_AUTH_USER_ID", "3")
     install_auth_db(monkeypatch)
@@ -177,8 +181,10 @@ def test_expired_or_tampered_tokens_are_rejected(monkeypatch):
         pass
 
 @pytest.fixture(autouse=True)
-def reset_limit(monkeypatch):
-    monkeypatch.setattr(auth_route, "_buckets", auth_route.OrderedDict())
+def reset_limit():
+    auth_route.reset_rate_limits()
+    yield
+    auth_route.reset_rate_limits()
 
 
 def test_register_login_and_profile_only_expose_public_fields(monkeypatch):
@@ -240,25 +246,27 @@ def test_invalid_registration_never_echoes_credentials(field, value):
     assert all("input" not in error for error in response.json()["detail"])
 
 
-def test_null_db_hash_denied_and_configured_hash_has_priority(monkeypatch):
+def test_null_db_hash_without_seed_denied_and_db_hash_has_priority(monkeypatch):
     set_auth_config(monkeypatch)
     install_auth_db(monkeypatch)
     monkeypatch.setitem(ACTIVE_USER, "password_hash", None)
     assert client.post("/api/v1/auth/login", json={"email": "other@example.test", "password": ""}).status_code == 401
     db_password = secrets.token_urlsafe(16)
     monkeypatch.setitem(ACTIVE_USER, "password_hash", auth.hash_password(db_password))
-    assert client.post("/api/v1/auth/login", json={"email": ACTIVE_USER["email"], "password": db_password}).status_code == 401
+    assert client.post("/api/v1/auth/login", json={"email": ACTIVE_USER["email"], "password": db_password}).status_code == 200
+    assert client.post("/api/v1/auth/login", json={"email": ACTIVE_USER["email"], "password": "correct-password"}).status_code == 401
 
 
-def test_login_and_register_share_ip_limit_and_recover(monkeypatch):
-    monkeypatch.setattr(auth_route, "AUTH_LIMIT", 2)
+def test_login_and_register_limits_are_separate_and_recover(monkeypatch):
+    monkeypatch.setattr(auth_route.LOGIN_PER_ACCOUNT, "limit", 1)
+    monkeypatch.setattr(auth_route.REGISTER_PER_IP, "limit", 1)
     now = [100.]
     monkeypatch.setattr(auth_route, "monotonic", lambda: now[0])
     data = dict(full_name="Test", email=auth.DEMO_EMAILS[0], password=secrets.token_urlsafe(16))
-    assert client.post("/api/v1/auth/register", json=data).status_code == 409
     set_auth_config(monkeypatch)
     install_auth_db(monkeypatch)
     assert client.post("/api/v1/auth/login", json=data).status_code == 401
+    assert client.post("/api/v1/auth/register", json=data).status_code == 409
     for endpoint in ("login", "register"):
         response = client.post(f"/api/v1/auth/{endpoint}", json=data)
         assert response.status_code == 429 and response.headers["Retry-After"] == "60"
@@ -324,7 +332,8 @@ def test_update_profile_and_change_password(monkeypatch):
         json={"current_password": "wrong-password", "new_password": "new-password-123"},
     )
     assert bad_pw.status_code == 400
-    assert "Mật khẩu hiện tại không chính xác" in bad_pw.json()["detail"]
+    assert bad_pw.json()["detail"]["code"] == "WRONG_PASSWORD"
+    assert "Mật khẩu hiện tại không chính xác" in bad_pw.json()["detail"]["message"]
 
     # 3. Change password - success
     good_pw = client.post(

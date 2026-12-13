@@ -11,17 +11,20 @@ import 'screens/user/station_detail_screen.dart';
 import 'screens/user/booking_screen.dart';
 import 'screens/user/schedule_result_screen.dart';
 import 'screens/user/sessions_screen.dart';
+import 'screens/user/walk_in_screen.dart';
 import 'screens/user/notifications_screen.dart';
 import 'screens/user/profile_screen.dart';
 import 'screens/host/host_stations_screen.dart';
 import 'screens/host/host_ports_screen.dart';
 import 'screens/host/host_schedule_screen.dart';
+import 'screens/host/host_report_screen.dart';
 import 'screens/admin/admin_clusters_screen.dart';
 import 'screens/admin/admin_review_screen.dart';
 import 'screens/admin/admin_tariff_screen.dart';
 import 'screens/admin/admin_solver_screen.dart';
 import 'screens/admin/admin_benchmark_screen.dart';
 import 'screens/admin/admin_forecast_screen.dart';
+import 'screens/admin/admin_audit_screen.dart';
 import 'widgets/mobile_frame.dart';
 
 GoRoute _page(String path, Widget Function() build) => GoRoute(
@@ -59,6 +62,10 @@ List<RouteBase> _userRoutes(ApiClient client) => [
       child: BookingScreen(
         key: ValueKey(state.uri.toString()),
         stationId: int.tryParse(state.uri.queryParameters['stationId'] ?? ''),
+        quick: state.uri.queryParameters['mode'] == 'quick',
+        prefill: state.extra is Map<String, dynamic>
+            ? state.extra as Map<String, dynamic>
+            : null,
         client: client,
       ),
     ),
@@ -74,6 +81,17 @@ List<RouteBase> _userRoutes(ApiClient client) => [
         bookingResult: state.extra is Map<String, dynamic>
             ? state.extra as Map<String, dynamic>
             : null,
+      ),
+    ),
+  ),
+  GoRoute(
+    path: '/walk-in',
+    pageBuilder: (context, state) => NoTransitionPage(
+      key: state.pageKey,
+      child: WalkInScreen(
+        key: ValueKey(state.uri.toString()),
+        stationId: int.tryParse(state.uri.queryParameters['stationId'] ?? ''),
+        client: client,
       ),
     ),
   ),
@@ -108,13 +126,26 @@ List<RouteBase> _webRoutes(ApiClient client) => [
       ),
     ),
   ),
+  GoRoute(
+    path: '/host/report',
+    pageBuilder: (context, state) => NoTransitionPage(
+      key: state.pageKey,
+      child: HostReportScreen(
+        key: ValueKey(state.uri.toString()),
+        stationId: int.tryParse(state.uri.queryParameters['stationId'] ?? ''),
+        month: state.uri.queryParameters['month'],
+        client: client,
+      ),
+    ),
+  ),
   GoRoute(path: '/admin', redirect: (_, _) => '/admin/clusters'),
   _page('/admin/clusters', () => AdminClustersScreen(client: client)),
   _page('/admin/review', () => AdminReviewScreen(client: client)),
   _page('/admin/tariff', () => AdminTariffScreen(client: client)),
-  _page('/admin/solver', () => const AdminSolverScreen()),
+  _page('/admin/solver', () => AdminSolverScreen(client: client)),
   _page('/admin/benchmark', () => AdminBenchmarkScreen(client: client)),
   _page('/admin/forecast', () => AdminForecastScreen(client: client)),
+  _page('/admin/audit', () => AdminAuditScreen(client: client)),
 ];
 
 GoRouter buildRouter({String? initialLocation, ApiClient? api}) {

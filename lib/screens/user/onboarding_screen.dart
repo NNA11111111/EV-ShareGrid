@@ -331,6 +331,8 @@ class _PriceHero extends StatelessWidget {
                   const Expanded(
                     child: BoldText('Giờ sạc tốt hôm nay', size: 14),
                   ),
+                  Pill.neutral('Minh hoạ'),
+                  const Gap(6),
                   Pill(
                     'AI',
                     bg: AppColors.sky100,
@@ -388,8 +390,8 @@ class _PriceHero extends StatelessWidget {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          BoldText('Tránh 09:30–11:30 & 17–20h', size: 14),
-                          MutedText('Giờ cao điểm 4.000 đ/kWh', size: 12),
+                          BoldText('Tránh khung giờ cao điểm', size: 14),
+                          MutedText('Giá theo biểu giá của cụm', size: 12),
                         ],
                       ),
                     ),

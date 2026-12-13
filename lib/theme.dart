@@ -151,3 +151,7 @@ String vnInt(num value) {
 
 String vnDec(num value, [int digits = 1]) =>
     value.toStringAsFixed(digits).replaceAll('.', ',');
+
+/// Tiền VND làm tròn tới đồng: 1.234.568 đ; null → '—'.
+String formatVnd(num? value) =>
+    value == null ? '—' : '${vnInt(value.round())} đ';

@@ -6,16 +6,20 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import time
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, Request
 
 from backend.db import connect, dict_cursor
+from backend.errors import api_error
 
+
+logger = logging.getLogger(__name__)
 
 DEMO_EMAILS = ("user1@sharegrid.vn", "host1@sharegrid.vn", "admin@sharegrid.vn")
 ISSUER = "ev-sharegrid"
@@ -120,6 +124,7 @@ def verify_password(password: str, encoded: str) -> bool:
 
 
 def configured_password_hashes() -> dict[str, str]:
+    """Strictly parse AUTH_PASSWORD_HASHES_JSON (used for first-time seeding only)."""
     raw = os.getenv("AUTH_PASSWORD_HASHES_JSON", "").strip()
     if not raw:
         raise AuthConfigurationError("AUTH_PASSWORD_HASHES_JSON is not configured")
@@ -130,6 +135,56 @@ def configured_password_hashes() -> dict[str, str]:
     if not isinstance(values, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in values.items()):
         raise AuthConfigurationError("AUTH_PASSWORD_HASHES_JSON must map email addresses to password hashes")
     return {email.strip().lower(): password_hash for email, password_hash in values.items()}
+
+
+def seed_password_hashes() -> dict[str, str]:
+    """Seed hashes from the environment, or {} when absent or malformed.
+
+    The database is the source of truth: these values only fill
+    app_user.password_hash while it is still NULL, so a missing or broken
+    variable must never block logins of accounts that already have a DB hash.
+    """
+    try:
+        return configured_password_hashes()
+    except AuthConfigurationError as exc:
+        if os.getenv("AUTH_PASSWORD_HASHES_JSON", "").strip():
+            logger.warning("Ignoring AUTH_PASSWORD_HASHES_JSON: %s", exc)
+        return {}
+
+
+_DUMMY_HASH: str | None = None
+
+
+def burn_password_check(password: str) -> None:
+    """Spend the same PBKDF2 work as a real check so unknown emails are not revealed by timing."""
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = hash_password(secrets.token_urlsafe(16))
+    verify_password(password, _DUMMY_HASH)
+
+
+NON_PRODUCTION_ENVS = frozenset({"development", "dev", "local", "test"})
+
+
+def is_production() -> bool:
+    """ENV defaults to production: only an explicit development value relaxes security."""
+    return os.getenv("ENV", "production").strip().lower() not in NON_PRODUCTION_ENVS
+
+
+def dev_auth_bypass_requested() -> bool:
+    return os.getenv("DEV_AUTH_BYPASS", "0").strip() == "1"
+
+
+def dev_auth_bypass_enabled() -> bool:
+    return dev_auth_bypass_requested() and not is_production()
+
+
+def check_startup_configuration() -> None:
+    """Refuse to start when the development login bypass is switched on in production."""
+    if dev_auth_bypass_requested():
+        if is_production():
+            raise RuntimeError("DEV_AUTH_BYPASS=1 is not allowed when ENV is production (set ENV=development)")
+        logger.warning("DEV_AUTH_BYPASS is enabled (ENV=%s): every request acts as DEV_AUTH_USER_ID", os.getenv("ENV"))
 
 
 def _fetch_active_user_by_id(user_id: int) -> AuthUser | None:
@@ -148,35 +203,35 @@ def _fetch_active_user_by_id(user_id: int) -> AuthUser | None:
 
 def get_current_user(request: Request) -> AuthUser:
     """Authenticate by signed token; the dev bypass is an explicit local-only setting."""
-    if os.getenv("DEV_AUTH_BYPASS", "0") == "1":
+    if dev_auth_bypass_enabled():
         try:
             user_id = int(os.getenv("DEV_AUTH_USER_ID", "3"))
         except ValueError as exc:
-            raise HTTPException(status_code=503, detail="DEV_AUTH_USER_ID must be an integer") from exc
+            raise api_error(503, "AUTH_MISCONFIGURED", "Cấu hình DEV_AUTH_USER_ID phải là số nguyên.") from exc
         try:
             user = _fetch_active_user_by_id(user_id)
         except Exception as exc:
-            raise HTTPException(status_code=503, detail="Authentication user store is unavailable") from exc
+            raise api_error(503, "AUTH_STORE_UNAVAILABLE", "Không truy cập được dữ liệu tài khoản. Vui lòng thử lại sau.") from exc
         if user is None:
-            raise HTTPException(status_code=401, detail="Development user is not active")
+            raise api_error(401, "AUTH_INVALID", "Tài khoản phát triển không còn hoạt động.")
         return user
 
     authorization = request.headers.get("Authorization", "")
     scheme, _, token = authorization.partition(" ")
     if scheme.lower() != "bearer" or not token:
-        raise HTTPException(status_code=401, detail="Bearer access token is required")
+        raise api_error(401, "AUTH_REQUIRED", "Cần đăng nhập để thực hiện thao tác này.")
     try:
         claims = decode_access_token(token)
     except AuthConfigurationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise api_error(503, "AUTH_MISCONFIGURED", "Máy chủ chưa cấu hình xác thực đúng.", {"reason": str(exc)}) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=401, detail="Invalid or expired access token") from exc
+        raise api_error(401, "AUTH_INVALID", "Phiên đăng nhập không hợp lệ hoặc đã hết hạn. Vui lòng đăng nhập lại.") from exc
     try:
         user = _fetch_active_user_by_id(claims["sub"])
     except Exception as exc:
-        raise HTTPException(status_code=503, detail="Authentication user store is unavailable") from exc
+        raise api_error(503, "AUTH_STORE_UNAVAILABLE", "Không truy cập được dữ liệu tài khoản. Vui lòng thử lại sau.") from exc
     if user is None or user.role != claims["role"]:
-        raise HTTPException(status_code=401, detail="Account is inactive or token role is no longer valid")
+        raise api_error(401, "AUTH_INVALID", "Tài khoản đã bị khóa hoặc vai trò đã thay đổi. Vui lòng đăng nhập lại.")
     return user
 
 
@@ -185,7 +240,7 @@ def require_roles(*roles: str):
 
     def dependency(user: AuthUser = Depends(get_current_user)) -> AuthUser:
         if user.role not in allowed:
-            raise HTTPException(status_code=403, detail="This account is not allowed to perform this action")
+            raise api_error(403, "FORBIDDEN", "Tài khoản này không có quyền thực hiện thao tác này.")
         return user
 
     return dependency

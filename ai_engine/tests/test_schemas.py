@@ -228,13 +228,13 @@ def test_invalid_response(output: dict[str, Any], path: tuple[str | int, ...], v
 
 def test_benchmark_roundtrip(snapshot: dict[str, Any], output: dict[str, Any]) -> None:
     """Benchmark nhận snapshot tùy chọn và biểu diễn rõ LLF fallback."""
-    request = BenchmarkRequest(scenario_id="demo", algorithms=[Algorithm.MILP], snapshot=snapshot)
+    request = BenchmarkRequest(scenario_id="demo", algorithms=[Algorithm.MILP_MPC], snapshot=snapshot)
     assert request.seed == 42 and request.repeats == 1
     assert BenchmarkRequest(scenario_id="demo", algorithms=[Algorithm.LLF]).snapshot is None
     output["status"] = "FALLBACK"
     response = BenchmarkResponse.model_validate({
         "scenario_id": "demo", "seed": 42, "repeats": 1,
-        "results": [{"algorithm": "MILP", "repeat_index": 0, "result": output}],
+        "results": [{"algorithm": "MILP_MPC", "repeat_index": 0, "result": output}],
     })
     assert response.results[0].result.algorithm == Algorithm.LLF
     assert BenchmarkResponse.model_validate_json(response.model_dump_json()) == response

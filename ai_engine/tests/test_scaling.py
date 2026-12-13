@@ -81,13 +81,13 @@ def test_61_requests_finish_without_fallback() -> None:
 
 
 @pytest.mark.parametrize("solver", [solve, solve_lp, solve_milp])
-def test_large_problem_uses_llf_and_validator_accepts(solver) -> None:
-    """Trên ngưỡng, LLF giữ trần cụm mà không giải MILP nguyên khối."""
+def test_large_problem_uses_master_lp_and_validator_accepts(solver) -> None:
+    """EV-N05: trên ngưỡng, tách theo trạm bằng Master LP thay vì đổ cả cụm về LLF."""
     request = OptimizeRequest.model_validate(request_snapshot(DECOMPOSE_THRESHOLD + 1))
     problem = normalize(request)
     solution = solver(problem)
 
-    assert solution.algorithm == "LLF"
-    assert solution.status == "FALLBACK"
-    assert solution.fallback_reason == "THRESHOLD_EXCEEDED"
+    assert solution.fallback_reason != "THRESHOLD_EXCEEDED"
+    assert (solution.algorithm, solution.status) in {("MASTER_LP", "FEASIBLE"), ("LLF", "FALLBACK")}
+    assert "llf_seed" in solution.stage_ms and "total" in solution.stage_ms
     assert validate_solution(problem, solution).ok

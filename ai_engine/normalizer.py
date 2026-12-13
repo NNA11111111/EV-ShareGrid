@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Literal
+from typing import Iterable, Iterator, Literal
 
-from .settings import EPS_KW, is_zero, snap
+from .settings import COMMIT_EPS_KWH, EPS_KW, is_zero, snap
 from .schemas import (
     ConnectorType, ControlType, OptimizeRequest, PortStatus, RequestStatus,
     ScheduleItem, Tariff, Algorithm, FallbackReason, SolverStatus, ChargingRequestIn,
@@ -36,6 +36,63 @@ def slot_to_iso(slot: int, t0_time: datetime) -> str:
     return (t0_time + slot * STEP).isoformat()
 
 
+class SlotSet:
+    """Tập slot tăng dần có thể có khoảng trống, ví dụ giờ đóng cửa giữa hai ngày.
+
+    Hỗ trợ cùng giao diện với range mà solver dùng: in, len, lặp, start, stop.
+    """
+
+    __slots__ = ("values", "_lookup")
+
+    def __init__(self, values: Iterable[int]) -> None:
+        self.values = tuple(sorted(set(values)))
+        self._lookup = frozenset(self.values)
+
+    @property
+    def start(self) -> int:
+        return self.values[0] if self.values else 0
+
+    @property
+    def stop(self) -> int:
+        return self.values[-1] + 1 if self.values else 0
+
+    def __contains__(self, t: object) -> bool:
+        return t in self._lookup
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(self.values)
+
+    def __len__(self) -> int:
+        return len(self.values)
+
+    def __bool__(self) -> bool:
+        return bool(self.values)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, (SlotSet, range)):
+            return self.values == tuple(other)
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self.values)
+
+    def __repr__(self) -> str:
+        return f"SlotSet({list(self.values)})"
+
+
+Slots = range | SlotSet
+
+
+def make_slots(values: Iterable[int]) -> Slots:
+    """Trả range khi các slot liền nhau, SlotSet khi có khoảng trống."""
+    ordered = sorted(set(values))
+    if not ordered:
+        return range(0)
+    if ordered[-1] - ordered[0] + 1 == len(ordered):
+        return range(ordered[0], ordered[-1] + 1)
+    return SlotSet(ordered)
+
+
 @dataclass(slots=True)
 class Solution:
     """Nghiệm thưa của solver, chỉ ghi công suất dương tại các slot có sạc."""
@@ -45,6 +102,8 @@ class Solution:
     algorithm: Algorithm
     shortfall: dict[str, float] = field(default_factory=dict)
     fallback_reason: FallbackReason = FallbackReason.NONE
+    # Thời gian từng giai đoạn bên trong bộ giải, mili giây (ví dụ llf_seed, milp_cost).
+    stage_ms: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,10 +120,10 @@ class NormPort:
 
 @dataclass(frozen=True, slots=True)
 class NormStation:
-    """Trạm với khoảng slot mở cửa đầy đủ."""
+    """Trạm với các slot mở cửa trọn vẹn (có thể gồm nhiều khoảng theo ngày)."""
     station_id: str
     station_power_kw: float
-    open_slots: range
+    open_slots: Slots
     port_ids: tuple[str, ...]
 
 
@@ -79,7 +138,7 @@ class NormRequest:
     departure_time: datetime
     arrival_slot: int
     departure_slot: int
-    active_slots: range
+    active_slots: Slots
     remaining_kwh: float
     priority_weight: float
     status: RequestStatus
@@ -88,6 +147,20 @@ class NormRequest:
     replacement_ports: tuple[str, ...]
     port_lost: bool
     feasible_max_kw: float
+    # Cam kết (EV-N06): số kWh còn phải giữ trong kỳ này (cùng gốc với remaining_kwh); 0 = không có.
+    commit_kwh: float = 0.0
+    # True khi cổng/trạm của xe có sự cố hoặc không còn đủ thời gian vật lý: cam kết thành phạt rất nặng.
+    commit_soft: bool = False
+    # Tùy chọn làm tròn theo giờ: khối bắt đầu lúc :00, dài bội số 1 giờ, giữ cổng tối đa 1 slot sau khi sạc xong.
+    hourly_rounding: bool = False
+
+
+def hour_slot(p: "NormProblem", t: int) -> bool:
+    """Slot t bắt đầu đúng đầu giờ (:00)."""
+    return (p.t0_time + t * STEP).minute == 0
+
+
+COMMIT_STATUSES = {RequestStatus.CONFIRMED, RequestStatus.CHARGING}
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +183,12 @@ class NormProblem:
     previous_schedule: dict[tuple[str, str, int], float] = field(default_factory=dict)
     source_requests: dict[str, ChargingRequestIn] = field(default_factory=dict)
     prior_on_slot: dict[str, int] = field(default_factory=dict)
+    # Trần riêng từng slot cho bài toán con của Master LP; None nghĩa là dùng grid_limit_kw.
+    grid_limit_by_slot: tuple[float, ...] | None = None
+
+    def grid_cap(self, t: int) -> float:
+        """Trần công suất cụm (hoặc ngân sách trạm do Master LP cấp) tại slot t."""
+        return self.grid_limit_kw if self.grid_limit_by_slot is None else self.grid_limit_by_slot[t]
 
 
 def _minutes(clock: str) -> int:
@@ -172,16 +251,21 @@ def normalize(req: OptimizeRequest) -> NormProblem:
     stations: dict[str, NormStation] = {}
     ports: dict[str, NormPort] = {}
     groups: dict[tuple[str, ConnectorType], list[str]] = {}
+    # Trạm + đầu nối có cổng MAINTENANCE/OFFLINE: cam kết của xe ở đó hạ thành phạt rất nặng.
+    faulty: set[tuple[str, ConnectorType]] = set()
     for station in req.stations:
         sid = station.station_id
-        stations[sid] = NormStation(sid, station.station_power_kw,
-            range(clipped(station.open_time, "ceil"), clipped(station.close_time, "floor")),
-            tuple(p.port_id for p in station.ports))
+        opened = (t for start, stop in station.intervals()
+                  for t in range(clipped(start, "ceil"), clipped(stop, "floor")))
+        stations[sid] = NormStation(sid, station.station_power_kw, make_slots(opened),
+                                    tuple(p.port_id for p in station.ports))
         for p in station.ports:
             ports[p.port_id] = NormPort(p.port_id, sid, p.connector_type, p.control_type,
                                         p.min_power_kw, p.max_power_kw, p.status)
             if p.status == PortStatus.ACTIVE:
                 groups.setdefault((sid, p.connector_type), []).append(p.port_id)
+            else:
+                faulty.add((sid, p.connector_type))
     candidates = {key: tuple(ids) for key, ids in groups.items()}
     maxima = {key: max(ports[i].max_power_kw for i in ids) for key, ids in candidates.items()}
     requests: dict[str, NormRequest] = {}
@@ -205,11 +289,18 @@ def normalize(req: OptimizeRequest) -> NormProblem:
         arrival = clipped(r.arrival_time, "ceil")
         departure = clipped(r.departure_time, "floor")
         opened = stations[r.station_id].open_slots
+        window = (range(max(arrival, opened.start), min(departure, opened.stop)) if isinstance(opened, range)
+                  else make_slots(t for t in opened if arrival <= t < departure))
+        commit = 0.0
+        if (r.committed_kwh and r.status in COMMIT_STATUSES and now < r.departure_time
+                and (r.commit_until is None or now < r.commit_until)):
+            commit = snap(min(remaining, max(0.0, r.committed_kwh - r.energy_delivered_kwh)))
         requests[r.request_id] = NormRequest(
             r.request_id, r.station_id, r.connector_type, r.vehicle_max_kw, r.arrival_time,
-            r.departure_time, arrival, departure, range(max(arrival, opened.start), min(departure, opened.stop)),
+            r.departure_time, arrival, departure, window,
             remaining, r.priority_weight, r.status, r.locked_port_id, ids, replacements,
-            lost, min(r.vehicle_max_kw, maximum))
+            lost, min(r.vehicle_max_kw, maximum), commit,
+            bool(commit) and (lost or not ids or key in faulty), r.hourly_rounding)
     previous: dict[tuple[str, str, int], float] = {}
     continuing: dict[str, str] = {}
     for row in req.previous_schedule:
@@ -236,6 +327,17 @@ def normalize(req: OptimizeRequest) -> NormProblem:
     # Nối lượt đang sạc vào slot có thể lập lịch đầu tiên, không tạo dòng cấp điện giả.
     prior_on_slot = {rid: (0 if first_mutable and (rid, pid, 0) not in previous else -1)
                      for rid, pid in continuing.items()}
+    # Cam kết vượt mức xe nhận được về mặt vật lý (đến muộn, còn ít slot) không thể giữ cứng.
+    frozen: dict[str, float] = {}
+    for (rid, _, t), kw in previous.items():
+        if t < first_mutable:
+            frozen[rid] = frozen.get(rid, 0.0) + kw * 0.25
+    for rid, r in list(requests.items()):
+        if r.commit_kwh and not r.commit_soft:
+            reach = frozen.get(rid, 0.0) + r.feasible_max_kw * 0.25 * sum(
+                1 for t in r.active_slots if t >= first_mutable)
+            if reach + COMMIT_EPS_KWH < r.commit_kwh:
+                requests[rid] = replace(r, commit_soft=True)
     return NormProblem(t0, now, count, 0.25, _prices(req.tariffs, t0, count), req.grid_limit_kw,
                        req.time_budget_ms, stations, ports, requests, skipped,
                        first_mutable_slot=first_mutable, previous_schedule=previous,
