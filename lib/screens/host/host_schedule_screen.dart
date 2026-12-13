@@ -119,7 +119,7 @@ class _StationSlotsState extends State<_StationSlots> {
                 contentPadding: EdgeInsets.zero,
                 title: BoldText(_time(slot)),
                 subtitle: MutedText(
-                  'Yêu cầu #${slot['request_id']} · Cổng #${slot['port_id']} · Lịch v${slot['version']}',
+                  'Yêu cầu #${slot['request_id']} · Cổng ${slot['port_code'] ?? '#${slot['port_id']}'} · Lịch v${slot['version']}',
                 ),
                 trailing: MutedText('${slot['power_kw']} kW'),
               ),
