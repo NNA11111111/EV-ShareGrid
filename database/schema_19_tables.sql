@@ -61,7 +61,8 @@ CREATE TABLE grid_cluster (
     centroid_lat NUMERIC(9,6),
     centroid_lng NUMERIC(9,6),
     boundary GEOMETRY(MultiPolygon, 4326),
-    grid_limit_kw NUMERIC(12,3) NOT NULL,
+    grid_limit_kw NUMERIC(12,3) NOT NULL
+        CONSTRAINT chk_cluster_grid_limit_positive CHECK (grid_limit_kw > 0),
     -- Trần cụm là cấu hình dự án (migration 340), không phải tải lưới đo được.
     grid_limit_source VARCHAR(20) NOT NULL DEFAULT 'CONFIG'
         CONSTRAINT grid_cluster_grid_limit_source_check CHECK (grid_limit_source IN ('CONFIG', 'REAL')),
@@ -96,7 +97,8 @@ CREATE TABLE charging_station (
     close_time TIME DEFAULT '23:59',
     is_24h BOOLEAN DEFAULT TRUE,
     verified BOOLEAN DEFAULT FALSE,
-    station_power_kw NUMERIC(12,3) NOT NULL,
+    station_power_kw NUMERIC(12,3) NOT NULL
+        CONSTRAINT chk_station_power_non_negative CHECK (station_power_kw >= 0),
     service_fee_vnd NUMERIC(14,2) DEFAULT 0.00,
     price_override_vnd_kwh NUMERIC(14,2),
     max_session_minutes INTEGER DEFAULT 360,
@@ -308,7 +310,8 @@ CREATE TABLE schedule (
     run_id BIGINT REFERENCES optimization_run(run_id),
     request_id BIGINT REFERENCES charging_request(request_id),
     port_id BIGINT REFERENCES port(port_id),
-    slot_start TIMESTAMPTZ NOT NULL,
+    slot_start TIMESTAMPTZ NOT NULL
+        CONSTRAINT chk_schedule_slot_aligned CHECK (mod(extract(epoch FROM slot_start), 900) = 0),
     power_kw NUMERIC(10,6) NOT NULL CONSTRAINT chk_schedule_power_positive CHECK (power_kw > 0),
     version INT DEFAULT 1,
     is_active BOOLEAN DEFAULT TRUE,

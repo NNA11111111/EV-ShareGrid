@@ -367,6 +367,53 @@ def test_schedule_slot_without_positive_power_is_rejected(db_conn, power_kw):
     ) is errors.CheckViolation
 
 
+@pytest.mark.parametrize(
+    ("slot_start", "expected"),
+    [
+        ("2026-12-10T10:15:00+07:00", None),
+        ("2026-12-10T10:45:00+07:00", None),
+        ("2026-12-10T10:07:00+07:00", errors.CheckViolation),
+        ("2026-12-10T10:15:30+07:00", errors.CheckViolation),
+        ("2026-12-10T10:15:00.5+07:00", errors.CheckViolation),
+    ],
+)
+def test_schedule_slot_must_start_on_a_15_minute_boundary(db_conn, slot_start, expected):
+    assert _db_error(
+        db_conn,
+        "INSERT INTO schedule (slot_start, power_kw) VALUES (%s, 1)",
+        (slot_start,),
+    ) is expected
+
+
+@pytest.mark.parametrize(("power_kw", "expected"), [(0, None), (22, None), (-1, errors.CheckViolation)])
+def test_station_power_cap_cannot_be_negative(catalog_ids, db_conn, power_kw, expected):
+    assert _db_error(
+        db_conn,
+        "UPDATE charging_station SET station_power_kw = %s WHERE station_id = %s",
+        (power_kw, catalog_ids["station_id"]),
+    ) is expected
+
+
+@pytest.mark.parametrize(("limit_kw", "expected"), [(0.5, None), (0, errors.CheckViolation), (-3, errors.CheckViolation)])
+def test_cluster_grid_limit_must_be_positive(db_conn, limit_kw, expected):
+    assert _db_error(
+        db_conn,
+        "INSERT INTO grid_cluster (name, province, grid_limit_kw) VALUES ('Cụm thử', 'Đà Nẵng', %s)",
+        (limit_kw,),
+    ) is expected
+
+
+def test_power_and_slot_checks_are_validated_on_the_migrated_template(db_conn):
+    names = ("chk_station_power_non_negative", "chk_cluster_grid_limit_positive", "chk_schedule_slot_aligned")
+    with db_conn.cursor() as cursor:
+        cursor.execute(
+            "SELECT conname, convalidated FROM pg_constraint WHERE conname = ANY(%s)",
+            (list(names),),
+        )
+        rows = dict(cursor.fetchall())
+    assert rows == {name: True for name in names}
+
+
 def test_second_default_vehicle_for_same_user_is_rejected(catalog_ids, db_conn):
     insert = (
         "INSERT INTO vehicle (user_id, model_id, plate_number, is_default) VALUES (%s, %s, %s, %s)"

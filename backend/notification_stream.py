@@ -21,7 +21,6 @@ import os
 import select
 import threading
 from collections.abc import AsyncIterator
-from datetime import datetime
 from typing import Any
 
 import psycopg2
