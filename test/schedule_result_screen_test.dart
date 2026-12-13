@@ -299,6 +299,29 @@ void main() {
       );
     });
 
+    testWidgets('tiết kiệm âm: không hiện số âm, giữ câu trung thực', (
+      tester,
+    ) async {
+      await _open(
+        tester,
+        _schedule(
+          extra: {'reference_cost_vnd': 9000.0, 'savings_vnd': -2340.0},
+        ),
+      );
+
+      final card = find.byKey(const ValueKey('schedule-summary'));
+      expect(
+        find.descendant(
+          of: card,
+          matching: find.textContaining('không rẻ hơn sạc ngay khi cắm'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('-2.340'), findsNothing);
+      expect(find.textContaining('−2.340'), findsNothing);
+      expect(find.textContaining('Tiết kiệm -'), findsNothing);
+    });
+
     testWidgets('thiếu trường mới: không lỗi, ẩn dòng tiết kiệm', (
       tester,
     ) async {
@@ -363,6 +386,112 @@ void main() {
         ),
         findsOneWidget,
       );
+    });
+  });
+
+  group('theo trạng thái request', () {
+    Map<String, dynamic> released(String status) => _schedule(
+      extra: {
+        'status': status,
+        'schedule_active': false,
+        'figures_source': null,
+        'slots': <Map<String, dynamic>>[],
+        'expected_soc': null,
+        'fulfillment_pct': null,
+        'estimated_cost_vnd': null,
+        'reference_cost_vnd': null,
+        'savings_vnd': null,
+        'shortfall_kwh': null,
+        'explanation': null,
+      },
+    )..remove('solver_status');
+
+    for (final (status, text) in const [
+      ('CANCELLED', 'đã hủy'),
+      ('NO_SHOW', 'không check-in'),
+      ('FAILED', 'không được xếp lịch'),
+    ]) {
+      testWidgets('$status: báo không còn lịch, ẩn số dự kiến', (tester) async {
+        await _open(tester, released(status));
+
+        final notice = find.byKey(const ValueKey('schedule-status-notice'));
+        expect(notice, findsOneWidget);
+        expect(
+          find.descendant(of: notice, matching: find.textContaining(text)),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('schedule-summary')), findsNothing);
+        expect(find.text('Đáp ứng nhu cầu'), findsNothing);
+        expect(find.textContaining('Pin dự kiến'), findsNothing);
+        expect(find.textContaining('Tiết kiệm'), findsNothing);
+        expect(find.text('Lịch theo slot 15 phút'), findsNothing);
+        expect(find.textContaining('API chưa'), findsNothing);
+        expect(find.text('Không còn lịch hiệu lực.'), findsOneWidget);
+      });
+    }
+
+    testWidgets('DONE: số liệu từ phiên sạc thật, không dùng pin dự kiến', (
+      tester,
+    ) async {
+      await _open(
+        tester,
+        _schedule(
+          extra: {
+            'status': 'DONE',
+            'schedule_active': false,
+            'figures_source': 'SESSION',
+            'expected_soc': null,
+            'estimated_cost_vnd': null,
+            'actual_cost_vnd': 5670.0,
+            'soc_end': 32.4,
+            'fulfillment_pct': 4.8,
+            'shortfall_kwh': 19.7,
+            'reference_cost_vnd': 5670.0,
+            'savings_vnd': 0.0,
+            'explanation': 'Đủ nhu cầu trước giờ rời.',
+          },
+        ),
+      );
+
+      expect(
+        find.byKey(const ValueKey('schedule-status-notice')),
+        findsOneWidget,
+      );
+      final card = find.byKey(const ValueKey('schedule-summary'));
+      expect(
+        find.descendant(of: card, matching: find.text('Pin lúc rút 32,4%')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: card,
+          matching: find.text('Tiền điện thực tế 5.670 đ'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Pin dự kiến'), findsNothing);
+      expect(find.text('4.8%'), findsOneWidget);
+      expect(find.text('Slot đã sạc'), findsOneWidget);
+      expect(find.textContaining('Đủ nhu cầu'), findsNothing);
+    });
+
+    testWidgets('PENDING chưa có slot: câu dễ hiểu thay câu kỹ thuật', (
+      tester,
+    ) async {
+      await _open(
+        tester,
+        _schedule(
+          extra: {
+            'status': 'PENDING',
+            'slots': <Map<String, dynamic>>[],
+            'schedule_active': true,
+            'figures_source': 'SCHEDULE',
+          },
+        ),
+      );
+
+      expect(find.textContaining('API chưa'), findsNothing);
+      expect(find.text('Yêu cầu đang chờ bộ xếp lịch.'), findsOneWidget);
     });
   });
 }

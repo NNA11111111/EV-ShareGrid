@@ -209,7 +209,7 @@ void main() {
     // Hàng đợi theo cụm.
     expect(find.text('Hải Châu – Trung tâm'), findsWidgets);
     expect(find.text('Sơn Trà – Ven biển'), findsWidgets);
-    expect(find.text('18:01'), findsOneWidget);
+    expect(find.textContaining('10/12 18:01'), findsNWidgets(2));
 
     // Job: trạng thái, worker, lỗi, lease hết hạn.
     expect(find.text('#13'), findsOneWidget);
@@ -227,7 +227,7 @@ void main() {
     expect(find.text('412'), findsOneWidget);
     expect(find.text('3,4'), findsOneWidget);
     expect(find.text('v7'), findsWidgets);
-    expect(find.text('17:45'), findsOneWidget);
+    expect(find.text('10/12 17:45'), findsOneWidget);
     expect(find.text('OPTIMAL'), findsOneWidget);
     expect(find.text('120 ms'), findsOneWidget);
   });
@@ -252,6 +252,41 @@ void main() {
       find.textContaining('bộ giải chính hết thời gian cho phép'),
       findsOneWidget,
     );
+  });
+
+  testWidgets('event chờ hơn 1 giờ: cảnh báo kèm ngày giờ của event cũ nhất', (
+    tester,
+  ) async {
+    await _open(tester, _fixture);
+
+    final warning = find.byKey(const ValueKey('stale-events-warning'));
+    expect(warning, findsOneWidget);
+    expect(
+      find.descendant(
+        of: warning,
+        matching: find.textContaining('Hải Châu – Trung tâm (từ 10/12 18:01)'),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('event vừa vào hàng đợi: chỉ hiện giờ, không cảnh báo', (
+    tester,
+  ) async {
+    final recent = DateTime.now().subtract(const Duration(minutes: 5));
+    await _open(tester, (request) async {
+      if (request.url.path == '/api/v1/admin/jobs') {
+        final jobs = jsonDecode(jsonEncode(_jobs)) as Map<String, dynamic>;
+        ((jobs['queue'] as List).first as Map)['oldest_pending_at'] = recent
+            .toUtc()
+            .toIso8601String();
+        return _json(jobs);
+      }
+      return _fixture(request);
+    });
+
+    expect(find.byKey(const ValueKey('stale-events-warning')), findsNothing);
+    expect(find.textContaining('10/12 18:01'), findsNothing);
   });
 
   testWidgets('không có event DEAD thì không có cảnh báo', (tester) async {

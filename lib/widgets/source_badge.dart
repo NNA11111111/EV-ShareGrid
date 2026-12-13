@@ -20,6 +20,7 @@ class SourceBadge extends StatelessWidget {
     'SIMULATED' => 'Mô phỏng',
     'CONFIG' => 'Cấu hình',
     'KHONG_RO' => 'Chưa rõ',
+    'CHU_TRAM_KHAI' => 'Chủ trạm khai',
     _ => null,
   };
 
@@ -72,25 +73,44 @@ class StationSources extends StatelessWidget {
     final sources = raw is Map ? raw : const {};
     if (sources.isEmpty) return const SizedBox.shrink();
     final open24h = station['is_24h'];
+    final verified = station['verified'] == true;
+    Object? source(String key) {
+      final code = sources[key];
+      return !verified && code == 'NHA_VAN_HANH' ? 'CHU_TRAM_KHAI' : code;
+    }
+
+    final ports = station['ports'];
+    final portCount = ports is List ? ports.length : station['port_count'];
+    final activePorts = ports is List
+        ? ports.whereType<Map>().where((p) => p['status'] == 'ACTIVE').length
+        : station['active_port_count'];
+    final located = station['lat'] != null && station['lng'] != null;
     return Wrap(
       spacing: 12,
       runSpacing: 4,
       children: [
         SourcedValue(
           'Trần trạm ${station['station_power_kw']} kW',
-          sources['station_power_kw'],
+          source('station_power_kw'),
         ),
         if (open24h != null)
           SourcedValue(
             open24h == true
                 ? 'Mở 24h'
                 : 'Mở ${station['open_time']}–${station['close_time']}',
-            sources['open_hours'],
+            source('open_hours'),
           ),
-        SourcedValue('Cổng', sources['ports']),
-        SourcedValue('Tọa độ', sources['coordinates']),
-        if (station['verified'] == true)
-          SourcedValue('Đã duyệt', sources['verified']),
+        if (portCount != null)
+          SourcedValue(
+            'Cổng: $portCount'
+            '${activePorts != null && activePorts != portCount ? ' ($activePorts hoạt động)' : ''}',
+            source('ports'),
+          ),
+        if (located)
+          SourcedValue('Tọa độ', source('coordinates'))
+        else
+          const MutedText('Tọa độ: chưa có'),
+        if (verified) SourcedValue('Đã duyệt', sources['verified']),
       ],
     );
   }

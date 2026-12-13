@@ -26,6 +26,9 @@ void main() {
           'open_time': '06:00',
           'close_time': '22:00',
           'verified': true,
+          'lat': 16.07,
+          'lng': 108.22,
+          'port_count': 2,
           'field_sources': {
             'station_power_kw': 'ASSUMED',
             'open_hours': 'NIEM_YET',
@@ -41,6 +44,58 @@ void main() {
     expect(find.text('Giả định'), findsOneWidget);
     expect(find.text('Niêm yết'), findsNWidgets(2));
     expect(find.text('Mô phỏng'), findsNWidgets(2));
+  });
+
+  testWidgets('trạm chờ duyệt do chủ trạm khai không gắn nhãn Xác nhận', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      _wrap(
+        const StationSources({
+          'station_power_kw': 22,
+          'is_24h': true,
+          'verified': false,
+          'status': 'PENDING',
+          'lat': null,
+          'lng': null,
+          'ports': [
+            {'port_id': 1, 'status': 'ACTIVE'},
+            {'port_id': 2, 'status': 'MAINTENANCE'},
+          ],
+          'field_sources': {
+            'station_power_kw': 'NHA_VAN_HANH',
+            'open_hours': 'NHA_VAN_HANH',
+            'coordinates': 'NHA_VAN_HANH',
+          },
+        }),
+      ),
+    );
+    expect(find.text('Xác nhận'), findsNothing);
+    expect(find.text('Chủ trạm khai'), findsNWidgets(2));
+    expect(find.text('Tọa độ: chưa có'), findsOneWidget);
+    expect(find.text('Cổng: 2 (1 hoạt động)'), findsOneWidget);
+  });
+
+  testWidgets('trạm đã duyệt giữ nhãn Xác nhận và số cổng', (tester) async {
+    await tester.pumpWidget(
+      _wrap(
+        const StationSources({
+          'station_power_kw': 22,
+          'verified': true,
+          'lat': 16.07,
+          'lng': 108.22,
+          'port_count': 4,
+          'active_port_count': 4,
+          'field_sources': {
+            'coordinates': 'NHA_VAN_HANH',
+            'ports': 'NHA_VAN_HANH',
+          },
+        }),
+      ),
+    );
+    expect(find.text('Cổng: 4'), findsOneWidget);
+    expect(find.text('Tọa độ'), findsOneWidget);
+    expect(find.text('Xác nhận'), findsNWidgets(2));
   });
 
   testWidgets('trạm chưa có nhãn nguồn không vẽ gì', (tester) async {

@@ -54,7 +54,49 @@ class _AdminSolverScreenState extends State<AdminSolverScreen> {
 
   static String _time(Object? value) {
     final time = DateTime.tryParse(value?.toString() ?? '');
-    return time == null ? '—' : formatVietnamTime(time);
+    if (time == null) return '—';
+    final wall = vietnamWallTime(time);
+    final today = vietnamWallTime(DateTime.now());
+    if (wall.year == today.year &&
+        wall.month == today.month &&
+        wall.day == today.day) {
+      return formatVietnamTime(time);
+    }
+    final day =
+        '${wall.day.toString().padLeft(2, '0')}/'
+        '${wall.month.toString().padLeft(2, '0')}'
+        '${wall.year == today.year ? '' : '/${wall.year}'}';
+    return '$day ${formatVietnamTime(time)}';
+  }
+
+  static Widget? _staleWarning(List<PortalRow> queue) {
+    final now = DateTime.now();
+    final stale = [
+      for (final row in queue)
+        if (DateTime.tryParse('${row['oldest_pending_at']}') case final oldest?
+            when now.difference(oldest) > const Duration(hours: 1))
+          '${row['cluster_name'] ?? 'Cụm #${row['cluster_id']}'} '
+              '(từ ${_time(row['oldest_pending_at'])})',
+    ];
+    if (stale.isEmpty) return null;
+    return Container(
+      key: const ValueKey('stale-events-warning'),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: AppColors.warningBg,
+        border: Border.all(color: AppColors.warning.withValues(alpha: .4)),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Text(
+        'Có event chờ hơn 1 giờ chưa được xử lý: ${stale.join(' · ')}. '
+        'Kiểm tra worker và hàng đợi tối ưu.',
+        style: AppFonts.body(
+          size: 13,
+          weight: FontWeight.w600,
+          color: AppColors.warning,
+        ),
+      ),
+    );
   }
 
   static String _version(Object? value) =>
@@ -151,8 +193,10 @@ class _AdminSolverScreenState extends State<AdminSolverScreen> {
       summary['by_status'],
     ).entries.map((e) => '${e.key} ${e.value}').join(' · ');
     final deadWarning = _deadWarning(totals, queue);
+    final staleWarning = _staleWarning(queue);
     return [
       if (deadWarning != null) ...[deadWarning, const Gap(16)],
+      if (staleWarning != null) ...[staleWarning, const Gap(16)],
       AutoGrid(
         minWidth: 200,
         children: [

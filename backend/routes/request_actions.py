@@ -91,7 +91,8 @@ def cancel_request(
                     (request_id, user.user_id),
                 )
                 cursor.execute(
-                    "UPDATE schedule SET is_active = FALSE WHERE request_id = %s AND is_active = TRUE AND slot_start >= CURRENT_TIMESTAMP",
+                    "UPDATE schedule SET is_active = FALSE WHERE request_id = %s AND is_active = TRUE "
+                    "AND slot_start + INTERVAL '15 minutes' > CURRENT_TIMESTAMP",
                     (request_id,),
                 )
                 # Cùng transaction với việc hủy: cụm vào hàng đợi, worker xếp lại phần còn lại.

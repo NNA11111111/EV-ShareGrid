@@ -12,6 +12,7 @@ import 'package:http/testing.dart';
 /// Fake backend for one request (#31) moving through the session lifecycle.
 class _Backend {
   String status = 'CONFIRMED';
+  num? committedKwh;
   final calls = <String>[];
   Object? lateBody;
 
@@ -21,6 +22,7 @@ class _Backend {
     'status': status,
     'arrival_time': '2026-12-10T17:00:00+07:00',
     'departure_time': '2026-12-10T20:00:00+07:00',
+    'committed_kwh': committedKwh,
   };
 
   Map<String, dynamic> get _progress => {
@@ -116,8 +118,11 @@ class _Backend {
 Future<_Backend> _open(
   WidgetTester tester, {
   String status = 'CONFIRMED',
+  num? committedKwh,
 }) async {
-  final backend = _Backend()..status = status;
+  final backend = _Backend()
+    ..status = status
+    ..committedKwh = committedKwh;
   await backend.client.login(email: 'user@example.test', password: 'fixture');
   await tester.pumpWidget(
     EvShareGridApp(initialLocation: '/sessions', api: backend.client),
@@ -175,6 +180,38 @@ void main() {
     expect(backend.lateBody, {'delay_minutes': 30});
     expect(find.textContaining('giờ đến mới 17:30'), findsOneWidget);
     expect(find.textContaining('cụm đang được tối ưu lại'), findsOneWidget);
+  });
+
+  testWidgets('Báo đến trễ khi lịch có cam kết kWh: cảnh báo sẽ bỏ cam kết', (
+    tester,
+  ) async {
+    await _open(tester, committedKwh: 8.75);
+
+    await _tapVisible(tester, find.text('Báo đến trễ'));
+
+    final warning = find.byKey(const ValueKey('late-commitment-warning'));
+    expect(warning, findsOneWidget);
+    expect(
+      find.descendant(of: warning, matching: find.textContaining('8,75 kWh')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: warning,
+        matching: find.textContaining('sẽ bỏ cam kết'),
+      ),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('Báo đến trễ khi chưa cam kết: không có cảnh báo', (
+    tester,
+  ) async {
+    await _open(tester, status: 'SCHEDULED');
+
+    await _tapVisible(tester, find.text('Báo đến trễ'));
+
+    expect(find.byKey(const ValueKey('late-commitment-warning')), findsNothing);
   });
 
   testWidgets('Lỗi chuyển trạng thái hiện thông điệp tiếng Việt của API', (

@@ -6,6 +6,7 @@ import '../../data/charging_time.dart';
 import '../../widgets/api_content.dart';
 import '../../widgets/common.dart';
 import '../../widgets/portal_data.dart';
+import '../../widgets/station_slot_grid.dart';
 import '../../widgets/web_shell.dart';
 
 class HostScheduleScreen extends StatefulWidget {
@@ -37,11 +38,7 @@ class _HostScheduleScreenState extends PortalRowsState<HostScheduleScreen> {
             child: MutedText('Chưa có trạm của tài khoản này.'),
           );
         }
-        final station = widget.stationId == null
-            ? stations.first
-            : stations
-                  .where((row) => row['station_id'] == widget.stationId)
-                  .firstOrNull;
+        final station = HostStationMemory.pick(stations, widget.stationId);
         if (station == null) {
           return const AppCard(
             child: MutedText('Trạm không thuộc tài khoản này.'),
@@ -60,6 +57,7 @@ class _HostScheduleScreenState extends PortalRowsState<HostScheduleScreen> {
               key: ValueKey(stationId),
               client: _api,
               stationId: stationId,
+              ports: portalRows(station['ports']),
             ),
           ],
         );
@@ -73,9 +71,11 @@ class _StationSlots extends StatefulWidget {
     super.key,
     required this.client,
     required this.stationId,
+    this.ports = const [],
   });
   final ApiClient client;
   final int stationId;
+  final List<PortalRow> ports;
 
   @override
   State<_StationSlots> createState() => _StationSlotsState();
@@ -107,24 +107,40 @@ class _StationSlotsState extends State<_StationSlots> {
         );
       }
       final slots = snapshot.data ?? const [];
-      return AppCard(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            BoldText('Slot đang hiệu lực · ${slots.length}'),
-            if (slots.isEmpty)
-              const MutedText('Trạm chưa có lịch được phân bổ.'),
-            for (final slot in slots)
-              ListTile(
-                contentPadding: EdgeInsets.zero,
-                title: BoldText(_time(slot)),
-                subtitle: MutedText(
-                  'Yêu cầu #${slot['request_id']} · Cổng #${slot['port_id']} · Lịch v${slot['version']}',
-                ),
-                trailing: MutedText('${slot['power_kw']} kW'),
-              ),
-          ],
-        ),
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          AppCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const BoldText('Sử dụng cổng theo slot 15 phút'),
+                const Gap(10),
+                StationSlotGrid(ports: widget.ports, slots: slots),
+              ],
+            ),
+          ),
+          const Gap(12),
+          AppCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                BoldText('Slot theo lịch còn hiệu lực · ${slots.length}'),
+                if (slots.isEmpty)
+                  const MutedText('Trạm chưa có lịch được phân bổ.'),
+                for (final slot in slots)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: BoldText(_time(slot)),
+                    subtitle: MutedText(
+                      'Yêu cầu #${slot['request_id']} · Cổng ${slot['port_code'] ?? '#${slot['port_id']}'} · Lịch v${slot['version']}',
+                    ),
+                    trailing: MutedText('${slot['power_kw']} kW'),
+                  ),
+              ],
+            ),
+          ),
+        ],
       );
     },
   );

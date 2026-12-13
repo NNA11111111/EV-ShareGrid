@@ -268,4 +268,38 @@ void main() {
 
     expect(find.text('Cao điểm: 5.000 đ/kWh'), findsOneWidget);
   });
+
+  testWidgets('rời màn Biểu giá khi chưa lưu thì hỏi lại', (tester) async {
+    final backend = _FakeBackend();
+    await _openEditor(tester, backend);
+
+    await tester.enterText(_field('MON_SAT', 0, 'price'), '1700');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Duyệt trạm').first);
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('tariff-unsaved-dialog')), findsOneWidget);
+    await tester.tap(find.text('Ở lại'));
+    await tester.pumpAndSettle();
+    expect(find.text('Lưu biểu giá'), findsOneWidget);
+
+    await tester.tap(find.text('Duyệt trạm').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Bỏ thay đổi'));
+    await tester.pumpAndSettle();
+    expect(find.text('Lưu biểu giá'), findsNothing);
+  });
+
+  testWidgets('rời màn Biểu giá khi không đổi gì thì không hỏi', (
+    tester,
+  ) async {
+    final backend = _FakeBackend();
+    await _openEditor(tester, backend);
+
+    await tester.tap(find.text('Duyệt trạm').first);
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('tariff-unsaved-dialog')), findsNothing);
+    expect(find.text('Lưu biểu giá'), findsNothing);
+  });
 }

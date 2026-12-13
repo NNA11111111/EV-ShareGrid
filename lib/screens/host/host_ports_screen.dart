@@ -97,11 +97,7 @@ class _HostPortsScreenState extends PortalRowsState<HostPortsScreen> {
             child: MutedText('Chưa có trạm của tài khoản này.'),
           );
         }
-        final station = widget.stationId == null
-            ? stations.first
-            : stations
-                  .where((row) => row['station_id'] == widget.stationId)
-                  .firstOrNull;
+        final station = HostStationMemory.pick(stations, widget.stationId);
         if (station == null) {
           return AppCard(
             child: TextButton(

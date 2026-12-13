@@ -164,15 +164,72 @@ def get_admin_stations(
     _admin: AuthUser = Depends(require_roles("ADMIN")),
 ):
     rows = _admin_rows("""
-        SELECT station_id, cluster_id, name, address, province, lat, lng,
-               status, verified, station_power_kw, is_24h,
-               to_char(open_time, 'HH24:MI') AS open_time,
-               to_char(close_time, 'HH24:MI') AS close_time, field_sources
-        FROM charging_station
-        WHERE (%s IS NULL OR status = %s)
-        ORDER BY station_id
+        SELECT s.station_id, s.cluster_id, s.name, s.address, s.province, s.lat, s.lng,
+               s.status, s.verified, s.station_power_kw, s.is_24h,
+               to_char(s.open_time, 'HH24:MI') AS open_time,
+               to_char(s.close_time, 'HH24:MI') AS close_time, s.field_sources, s.source_type,
+               c.name AS cluster_name, c.province AS cluster_province,
+               c.grid_limit_kw AS cluster_grid_limit_kw,
+               COALESCE(ports.port_count, 0) AS port_count,
+               COALESCE(ports.active_port_count, 0) AS active_port_count
+        FROM charging_station s
+        LEFT JOIN grid_cluster c ON c.cluster_id = s.cluster_id
+        LEFT JOIN LATERAL (
+            SELECT COUNT(*) AS port_count,
+                   COUNT(*) FILTER (WHERE p.status = 'ACTIVE') AS active_port_count
+            FROM port p WHERE p.station_id = s.station_id
+        ) ports ON TRUE
+        WHERE (%s IS NULL OR s.status = %s)
+        ORDER BY s.station_id
     """, (status, status))
-    return {"count": len(rows), "data": rows}
+    data = [{**row, "review_warnings": review_warnings(row)} for row in rows]
+    return {"count": len(data), "data": data}
+
+
+_PROVINCE_PREFIXES = ("thành phố ", "tp. ", "tp.", "tp ", "tỉnh ")
+
+
+def _province_key(value) -> str:
+    text = " ".join(str(value or "").lower().split())
+    for prefix in _PROVINCE_PREFIXES:
+        if text.startswith(prefix):
+            text = text[len(prefix):].strip()
+    return text
+
+
+def _kw(value) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _kw_text(value: float) -> str:
+    return f"{value:g}".replace(".", ",")
+
+
+def review_warnings(station) -> list[dict]:
+    warnings = []
+    get = station.get
+    if get("lat") is None or get("lng") is None:
+        warnings.append({"code": "STATION_LOCATION_MISSING", "blocking": True,
+                         "message": "Trạm cần có đủ vĩ độ và kinh độ trước khi duyệt."})
+    power = _kw(get("station_power_kw"))
+    if power <= 0:
+        warnings.append({"code": "STATION_POWER_MISSING", "blocking": True,
+                         "message": "Trạm chưa có trần công suất (0 kW): cần nhập trần trạm trước khi duyệt."})
+    if get("active_port_count") is not None and int(get("active_port_count") or 0) == 0:
+        warnings.append({"code": "STATION_NO_ACTIVE_PORT", "blocking": True,
+                         "message": "Trạm chưa có cổng đang hoạt động: cần thêm cổng trước khi duyệt."})
+    province, cluster_province = get("province"), get("cluster_province")
+    if province and cluster_province and _province_key(province) != _province_key(cluster_province):
+        warnings.append({"code": "PROVINCE_MISMATCH", "blocking": False,
+                         "message": f"Trạm ở {province} nhưng cụm #{get('cluster_id')} thuộc {cluster_province}."})
+    limit = _kw(get("cluster_grid_limit_kw"))
+    if power > 0 and limit > 0 and power > limit:
+        warnings.append({"code": "STATION_CAP_OVER_CLUSTER", "blocking": False,
+                         "message": f"Trần trạm {_kw_text(power)} kW lớn hơn trần cụm {_kw_text(limit)} kW."})
+    return warnings
 
 
 @router.patch("/clusters/{cluster_id}")
@@ -244,6 +301,19 @@ def _ensure_cluster_can_stop(cursor, cluster_id: int) -> None:
         )
 
 
+def _ensure_station_ready(cursor, station_id: int) -> None:
+    cursor.execute(
+        "SELECT station_power_kw, "
+        "(SELECT COUNT(*) FROM port p WHERE p.station_id = %s AND p.status = 'ACTIVE') AS active_port_count "
+        "FROM charging_station WHERE station_id = %s",
+        (station_id, station_id),
+    )
+    readiness = cursor.fetchone() or {}
+    for warning in review_warnings({**readiness, "lat": 0, "lng": 0}):
+        if warning["blocking"]:
+            raise api_error(409, warning["code"], warning["message"])
+
+
 @router.patch("/stations/{station_id}/verify")
 def verify_station(
     station_id: int,
@@ -270,6 +340,8 @@ def verify_station(
                     raise api_error(404, "STATION_NOT_FOUND", "Không tìm thấy trạm sạc.")
                 if body.verified and (station["lat"] is None or station["lng"] is None):
                     raise api_error(409, "STATION_LOCATION_MISSING", "Trạm cần có đủ vĩ độ và kinh độ trước khi duyệt.")
+                if body.verified:
+                    _ensure_station_ready(cursor, station_id)
                 cursor.execute(
                     "UPDATE charging_station SET verified = %s, status = %s, expected_back_at = NULL "
                     "WHERE station_id = %s RETURNING status",
