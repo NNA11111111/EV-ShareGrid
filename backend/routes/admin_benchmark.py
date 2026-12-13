@@ -20,15 +20,17 @@ import hashlib
 import json
 import os
 import subprocess
-from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
+from statistics import fmean, pstdev
 from typing import Annotated, Any
 
 import httpx
+import psycopg2
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, StrictInt, StringConstraints, model_validator
 
+from ai_engine.scenario_builder import aggregate_algorithm, load_catalog, read_table, scenario_snapshots
 from ai_engine.schemas import Algorithm, BenchmarkResponse, OptimizeRequest
 from backend import audit
 from backend.auth import AuthUser, require_roles
@@ -45,6 +47,8 @@ AI_BENCHMARK_TIMEOUT_SECONDS = 120.0
 # Kịch bản dựng sẵn trong ai_engine/data/scenarios/ (backend không đọc được thư mục đó).
 KNOWN_AI_SCENARIOS = ("demo",)
 REPO_ROOT = Path(__file__).resolve().parents[2]
+SCENARIO_DATA_DIR = Path(os.getenv("BENCHMARK_DATA_DIR", str(REPO_ROOT / "data")))
+AI_HEALTH_TIMEOUT_SECONDS = 3.0
 
 ScenarioKey = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9_-]{1,50}$")]
 
@@ -90,19 +94,48 @@ class BenchmarkRunBody(BaseModel):
         return self
 
 
-def _scenario_kind(config: dict | None) -> tuple[bool, str | None]:
+def _scenario_file(active_requests: int | None) -> Path | None:
+    if not active_requests:
+        return None
+    path = SCENARIO_DATA_DIR / f"scenario_{int(active_requests)}_requests.csv"
+    return path if path.is_file() else None
+
+
+@lru_cache(maxsize=8)
+def _file_snapshots(path: str, mtime: float, label: str) -> dict[str, dict]:
+    return scenario_snapshots(read_table(Path(path)), load_catalog(SCENARIO_DATA_DIR), label)
+
+
+def _scenario_kind(config: dict | None, active_requests: int | None = None) -> tuple[bool, str | None]:
     config = config or {}
     if config.get("snapshot") is not None:
         return True, "SNAPSHOT"
     if config.get("ai_scenario_id"):
         return True, "AI_SCENARIO"
+    if _scenario_file(active_requests) is not None:
+        return True, "SCENARIO_FILE"
     return False, None
+
+
+def _ai_algorithms() -> tuple[list[str], str]:
+    contract = [algorithm.value for algorithm in Algorithm]
+    ai_url = os.getenv("AI_URL", "").strip().rstrip("/")
+    if not ai_url:
+        return contract, "CONTRACT"
+    try:
+        response = httpx.get(f"{ai_url}/health", timeout=AI_HEALTH_TIMEOUT_SECONDS)
+        names = response.json().get("algorithms") if response.status_code == 200 else None
+    except (httpx.HTTPError, ValueError, AttributeError):
+        names = None
+    if not isinstance(names, list):
+        return contract, "CONTRACT"
+    return [name for name in contract if name in names], "AI_ENGINE"
 
 
 def _resolve_db_scenario(scenario_id: int) -> dict:
     try:
         with transaction() as connection, dict_cursor(connection) as cursor:
-            cursor.execute("SELECT scenario_id, name, seed, config_json FROM simulation_scenario "
+            cursor.execute("SELECT scenario_id, name, seed, active_requests, config_json FROM simulation_scenario "
                            "WHERE scenario_id = %s", (scenario_id,))
             row = cursor.fetchone()
     except Exception as exc:  # noqa: BLE001
@@ -110,7 +143,7 @@ def _resolve_db_scenario(scenario_id: int) -> dict:
     if row is None:
         raise api_error(404, "BENCHMARK_SCENARIO_NOT_FOUND", f"Không tìm thấy kịch bản {scenario_id}.",
                         {"scenario_id": scenario_id}, ["Chọn kịch bản từ GET /api/v1/admin/benchmark/scenarios."])
-    runnable, _ = _scenario_kind(row["config_json"])
+    runnable, _ = _scenario_kind(row["config_json"], row["active_requests"])
     if not runnable:
         raise api_error(409, "BENCHMARK_SCENARIO_NOT_RUNNABLE",
                         f"Kịch bản {scenario_id} chỉ có mô tả, chưa có dữ liệu đầu vào để chạy benchmark.",
@@ -123,8 +156,16 @@ def _plan(body: BenchmarkRunBody) -> dict:
     """Xác định payload gửi AI và cách tìm/đăng ký kịch bản trong DB (chưa ghi gì)."""
     if isinstance(body.scenario_id, int):
         row = _resolve_db_scenario(body.scenario_id)
-        config = row["config_json"]
+        config = row["config_json"] or {}
         snapshot = config.get("snapshot")
+        if snapshot is None and not config.get("ai_scenario_id"):
+            return {
+                "scenario_id": row["scenario_id"],
+                "seed": body.seed if body.seed is not None else (row["seed"] if row["seed"] is not None else 42),
+                "ai_scenario_id": f"db-{row['scenario_id']}",
+                "snapshot": None,
+                "scenario_file": _scenario_file(row["active_requests"]),
+            }
         return {
             "scenario_id": row["scenario_id"],
             "seed": body.seed if body.seed is not None else (row["seed"] if row["seed"] is not None else 42),
@@ -221,47 +262,125 @@ def _history_row(row: dict) -> dict:
     }
 
 
+def _single_snapshot_runs(result: BenchmarkResponse) -> tuple[list[dict], list[dict], int]:
+    entries = []
+    for run in result.results:
+        outcome = run.result
+        entries.append({
+            "algorithm": run.algorithm.value,
+            "repeat_index": run.repeat_index,
+            "metrics": {
+                "status": outcome.status.value,
+                "algorithm": outcome.algorithm.value if outcome.algorithm else None,
+                "requested_algorithm": run.algorithm.value,
+                "fallback_reason": outcome.fallback_reason.value,
+                "solve_ms": outcome.solve_ms,
+                **outcome.kpi.model_dump(mode="json"),
+                "n_requests": len(outcome.request_results),
+                "active_requests": len(outcome.request_results),
+            },
+        })
+    n_requests = len(result.results[0].result.request_results) if result.results else 0
+    return entries, [s.model_dump(mode="json") for s in result.summary], n_requests
+
+
+def _scenario_file_runs(plan: dict, body: BenchmarkRunBody) -> tuple[list[dict], list[dict], int]:
+    path = plan["scenario_file"]
+    snapshots = _file_snapshots(str(path), path.stat().st_mtime, plan["ai_scenario_id"])
+    responses = {}
+    for cluster_id, snapshot in snapshots.items():
+        result = _call_ai({"scenario_id": f"{plan['ai_scenario_id']}-c{cluster_id}",
+                           "algorithms": [a.value for a in body.algorithms], "seed": plan["seed"],
+                           "repeats": body.repeats, "snapshot": snapshot})
+        responses[cluster_id] = result.model_dump(mode="json")
+    counts = {cluster_id: len(snapshot["requests"]) for cluster_id, snapshot in snapshots.items()}
+    n_requests = sum(counts.values())
+    entries = []
+    summary = []
+    for algorithm in body.algorithms:
+        runs = []
+        for repeat_index in range(body.repeats):
+            picked = {
+                cluster_id: {"results": [run for run in response["results"]
+                                         if run["algorithm"] == algorithm.value
+                                         and run["repeat_index"] == repeat_index]}
+                for cluster_id, response in responses.items()
+            }
+            if any(not item["results"] for item in picked.values()):
+                continue
+            merged = aggregate_algorithm(picked, counts, algorithm.value)
+            runs.append(merged)
+            entries.append({
+                "algorithm": algorithm.value,
+                "repeat_index": repeat_index,
+                "metrics": {
+                    "status": merged["status"],
+                    "algorithm": " + ".join(merged["actual_algorithms"]) or None,
+                    "actual_algorithms": merged["actual_algorithms"],
+                    "requested_algorithm": algorithm.value,
+                    "fallback_reason": merged["fallback_reason"],
+                    "solve_ms": merged["solve_ms"],
+                    "solve_ms_max_cluster": merged["solve_ms_max_cluster"],
+                    **(merged["kpi"] or {}),
+                    "n_requests": n_requests,
+                    "active_requests": n_requests,
+                    "tariff": "TOU",
+                    "scenario_file": path.name,
+                    "cluster_results": merged["cluster_results"],
+                },
+            })
+        if runs:
+            statuses = {run["status"] for run in runs}
+            times = [run["solve_ms"] for run in runs]
+            summary.append({
+                "algorithm": algorithm.value,
+                "status": next(iter(statuses)) if len(statuses) == 1 else "MIXED",
+                "actual_algorithms": sorted({name for run in runs for name in run["actual_algorithms"]}),
+                "kpi": runs[-1]["kpi"],
+                "solve_ms_mean": fmean(times),
+                "solve_ms_std": pstdev(times),
+            })
+    return entries, summary, n_requests
+
+
 @router.post("/benchmark/run")
 def run_benchmark(body: BenchmarkRunBody, admin: AuthUser = Depends(ADMIN)):
     plan = _plan(body)
-    ai_payload = {"scenario_id": plan["ai_scenario_id"], "algorithms": [a.value for a in body.algorithms],
-                  "seed": plan["seed"], "repeats": body.repeats}
-    if plan["snapshot"] is not None:
-        ai_payload["snapshot"] = plan["snapshot"]
-    result = _call_ai(ai_payload)
-    not_implemented = [s.algorithm.value for s in result.summary if s.status == "NOT_IMPLEMENTED"]
-    if not result.results:
+    if plan.get("scenario_file") is not None:
+        entries, summary, n_requests = _scenario_file_runs(plan, body)
+        result_seed, result_repeats, ai_scenario = plan["seed"], body.repeats, plan["ai_scenario_id"]
+    else:
+        ai_payload = {"scenario_id": plan["ai_scenario_id"], "algorithms": [a.value for a in body.algorithms],
+                      "seed": plan["seed"], "repeats": body.repeats}
+        if plan["snapshot"] is not None:
+            ai_payload["snapshot"] = plan["snapshot"]
+        result = _call_ai(ai_payload)
+        entries, summary, n_requests = _single_snapshot_runs(result)
+        result_seed, result_repeats, ai_scenario = result.seed, result.repeats, result.scenario_id
+    not_implemented = [item["algorithm"] for item in summary if item["status"] == "NOT_IMPLEMENTED"]
+    if not entries:
         raise api_error(409, "BENCHMARK_NO_RESULTS", "AI Engine không chạy được thuật toán nào đã chọn; không có gì để lưu.",
                         {"not_implemented": not_implemented}, ["Chọn thuật toán khác (xem GET /health của AI Engine)."])
 
     version = code_version()
-    n_requests = len(result.results[0].result.request_results)
     try:
         with transaction() as connection, dict_cursor(connection) as cursor:
             scenario, created = _lock_or_register(cursor, plan, n_requests)
             scenario_id = scenario["scenario_id"]
             next_repeat: dict[str, int] = {}
             saved = []
-            for run in result.results:
-                algorithm = run.algorithm.value
+            for entry in entries:
+                algorithm = entry["algorithm"]
                 if algorithm not in next_repeat:
                     cursor.execute("SELECT COALESCE(MAX(repeat_no), 0) AS last FROM benchmark_result "
                                    "WHERE scenario_id = %s AND algorithm = %s", (scenario_id, algorithm))
                     next_repeat[algorithm] = cursor.fetchone()["last"]
                 next_repeat[algorithm] += 1
-                outcome = run.result
                 metrics = {
-                    "status": outcome.status.value,
-                    "algorithm": outcome.algorithm.value if outcome.algorithm else None,
-                    "requested_algorithm": algorithm,
-                    "fallback_reason": outcome.fallback_reason.value,
-                    "solve_ms": outcome.solve_ms,
-                    **outcome.kpi.model_dump(mode="json"),
-                    "n_requests": len(outcome.request_results),
-                    "active_requests": len(outcome.request_results),
-                    "seed": result.seed,
-                    "ai_scenario_id": result.scenario_id,
-                    "ai_repeat_index": run.repeat_index,
+                    **entry["metrics"],
+                    "seed": result_seed,
+                    "ai_scenario_id": ai_scenario,
+                    "ai_repeat_index": entry["repeat_index"],
                     "code_version": version,
                     "source_type": "SIMULATED",
                     "is_simulated": True,
@@ -279,12 +398,17 @@ def run_benchmark(body: BenchmarkRunBody, admin: AuthUser = Depends(ADMIN)):
                 "scenario_created": created,
                 "algorithms": [a.value for a in body.algorithms],
                 "repeats": body.repeats,
-                "seed": result.seed,
+                "seed": result_seed,
                 "code_version": version,
                 "benchmark_ids": [row["benchmark_id"] for row in saved],
             })
     except HTTPException:
         raise
+    except psycopg2.errors.UniqueViolation as exc:
+        raise api_error(409, "BENCHMARK_ID_CONFLICT",
+                        "Mã kịch bản hoặc kết quả benchmark bị trùng với dữ liệu đã có. "
+                        "Quản trị viên cần đồng bộ lại bộ đếm mã (migration 350) rồi chạy lại.",
+                        {"constraint": getattr(exc.diag, "constraint_name", None)}) from exc
     except Exception as exc:  # noqa: BLE001
         raise _database_unavailable(exc) from exc
     return {
@@ -293,10 +417,10 @@ def run_benchmark(body: BenchmarkRunBody, admin: AuthUser = Depends(ADMIN)):
         "scenario_created": created,
         "code_version": version,
         "is_simulated": True,
-        "seed": result.seed,
-        "repeats": result.repeats,
+        "seed": result_seed,
+        "repeats": result_repeats,
         "not_implemented": not_implemented,
-        "summary": [s.model_dump(mode="json") for s in result.summary],
+        "summary": summary,
         "results": saved,
     }
 
@@ -362,7 +486,7 @@ def list_scenarios(_admin: AuthUser = Depends(ADMIN)):
     registered_ai = set()
     for row in rows:
         config = row["config_json"] or {}
-        runnable, run_source = _scenario_kind(config)
+        runnable, run_source = _scenario_kind(config, row["active_requests"])
         if run_source == "AI_SCENARIO":
             registered_ai.add(config["ai_scenario_id"])
         data.append({
@@ -388,4 +512,5 @@ def list_scenarios(_admin: AuthUser = Depends(ADMIN)):
                 "runnable": True, "run_source": "AI_SCENARIO", "ai_scenario_id": key,
                 "result_count": 0, "last_measured_at": None, "created_at": None,
             })
-    return {"count": len(data), "data": data}
+    algorithms, algorithms_source = _ai_algorithms()
+    return {"count": len(data), "data": data, "algorithms": algorithms, "algorithms_source": algorithms_source}

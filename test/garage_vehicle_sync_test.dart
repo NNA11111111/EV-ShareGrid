@@ -88,7 +88,7 @@ void main() {
     GoRouter.of(tester.element(find.text('Xe của tôi'))).go('/booking');
     await tester.pumpAndSettle();
 
-    expect(find.text('Tài khoản chưa có xe thật để đặt lịch.'), findsNothing);
+    expect(find.textContaining('Bạn chưa đăng ký xe'), findsNothing);
     expect(find.text('Xe đi làm · 43A-123.45 (mặc định)'), findsOneWidget);
   });
 }

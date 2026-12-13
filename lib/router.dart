@@ -173,8 +173,12 @@ GoRouter buildRouter({String? initialLocation, ApiClient? api}) {
         return switch (role) {
           'HOST' => '/host/stations',
           'ADMIN' => '/admin/clusters',
-          _ => '/home',
+          _ => client.needsFirstVehicle ? '/garage' : '/home',
         };
+      }
+      if (client.needsFirstVehicle &&
+          !const {'/garage', '/profile'}.contains(path)) {
+        return '/garage';
       }
       return null;
     },

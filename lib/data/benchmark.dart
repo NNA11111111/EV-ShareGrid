@@ -162,6 +162,7 @@ class BenchmarkScenario {
       name = _requiredText(row['name'], 'name'),
       aiScenarioId = _text(row['ai_scenario_id']),
       runnable = row['runnable'] == true,
+      runSource = _text(row['run_source']),
       isSimulated = row['is_simulated'] != false,
       seed = row['seed'] is int ? row['seed'] as int : null,
       activeRequests = row['active_requests'] is int
@@ -176,6 +177,7 @@ class BenchmarkScenario {
 
   /// False for descriptive-only scenarios: shown, but they cannot be run.
   final bool runnable;
+  final String? runSource;
   final bool isSimulated;
   final int? seed;
   final int? activeRequests;
@@ -183,6 +185,8 @@ class BenchmarkScenario {
 
   /// `scenario_id` for `POST /admin/benchmark/run`: the DB id, else the key.
   Object? get runKey => id ?? aiScenarioId;
+
+  bool get runsPerAlgorithm => runSource == 'SCENARIO_FILE';
 }
 
 Map<String, dynamic> _object(Object? value, String field) {

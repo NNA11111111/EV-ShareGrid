@@ -27,7 +27,24 @@ class _Backend {
       case ('POST', '/api/v1/auth/login'):
         return {'access_token': 'fixture-$role'};
       case ('GET', '/api/v1/auth/me'):
-        return {'user_id': 7, 'role': role, 'vehicles': []};
+        return {
+          'user_id': 7,
+          'role': role,
+          'vehicles': [
+            {
+              'vehicle_id': 1,
+              'model_id': 1,
+              'plate_number': '43A-000.01',
+              'nickname': 'Xe 1',
+              'is_default': true,
+              'brand': 'VinFast',
+              'model_name': 'VF 5 Plus',
+              'connector_type': 'CCS2',
+              'battery_kwh': 37.23,
+              'max_kw': 50,
+            },
+          ],
+        };
       case ('GET', '/api/v1/clusters'):
         return {
           'data': [

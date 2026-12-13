@@ -129,6 +129,29 @@ def test_load_history_feeds_forecast_pipeline_and_reruns_cleanly(seeded_db, db_c
     assert simulated[-1]["hour_start"] == now - timedelta(hours=1)
 
 
+
+def test_history_loaded_tells_the_seed_step_to_skip_a_second_load(seeded_db, db_conn, history):
+    with db_conn.cursor() as cursor:
+        assert gch.history_loaded(cursor) is False
+    with db_conn, db_conn.cursor() as cursor:
+        gch.load_history(cursor, history)
+    with db_conn.cursor() as cursor:
+        assert gch.history_loaded(cursor) is True
+    db_conn.commit()
+
+
+
+def test_sessions_follow_ports_renumbered_on_an_old_volume(seeded_db, db_conn, history):
+    with db_conn, db_conn.cursor() as cursor:
+        cursor.execute("UPDATE port SET port_id = port_id + 5000000")
+    with db_conn, db_conn.cursor() as cursor:
+        loaded = gch.load_history(cursor, history)
+
+    assert _scalar(db_conn, "SELECT count(*) FROM charging_session s JOIN charging_request r USING (request_id) "
+                            "WHERE r.scenario_id = %s AND s.port_id >= 5000000",
+                   (loaded["scenario_id"],)) == len(history.sessions)
+
+
 def test_pipeline_cli_passes_history_window_and_fixed_now(monkeypatch, capsys):
     seen = {}
 

@@ -155,3 +155,29 @@ def test_scenario_seed_leaves_sequence_ahead(seed_db_config, db_conn):
             "INSERT INTO simulation_scenario (name, active_requests) VALUES ('Mới', 50)"
         )
     db_conn.commit()
+
+
+def test_migration_moves_a_sequence_left_behind_by_an_old_seed(pg_database_url, db_conn):
+    from backend.migrations import MIGRATIONS_DIR, apply_migrations
+
+    with db_conn.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO simulation_scenario (scenario_id, name, active_requests) "
+            "VALUES (1, 'A', 100), (2, 'B', 500), (6, 'C', 10000)"
+        )
+        cursor.execute("SELECT setval(pg_get_serial_sequence('simulation_scenario', 'scenario_id'), 4)")
+        cursor.execute("SELECT setval(pg_get_serial_sequence('port', 'port_id'), 5000)")
+        cursor.execute("DELETE FROM schema_migrations WHERE filename = '350_sync_seed_sequences.sql'")
+    db_conn.commit()
+
+    assert "350_sync_seed_sequences.sql" in apply_migrations(pg_database_url, MIGRATIONS_DIR)
+
+    assert _sequence_gaps(db_conn, {"simulation_scenario": "scenario_id"}) == {}
+    with db_conn.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO simulation_scenario (name, active_requests) VALUES ('Mới', 50) RETURNING scenario_id"
+        )
+        assert cursor.fetchone()[0] == 7
+        cursor.execute("SELECT pg_sequence_last_value(pg_get_serial_sequence('port', 'port_id'))")
+        assert cursor.fetchone()[0] == 5000
+    db_conn.commit()

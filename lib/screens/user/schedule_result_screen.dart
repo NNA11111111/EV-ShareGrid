@@ -349,10 +349,10 @@ class _ScheduleResultScreenState extends State<ScheduleResultScreen> {
       gap: 12,
       tab: UserTab.smart,
       actionBar: actionBar,
+      navWithActions: true,
       children: [
         MobileHeader(
           title: 'Kết quả lịch sạc',
-          onBack: () => context.go('/booking'),
           trailing: const Pill(
             'Dữ liệu máy chủ',
             bg: AppColors.successBg,

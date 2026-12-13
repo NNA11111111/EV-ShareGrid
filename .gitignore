@@ -63,3 +63,6 @@ firebase-debug.log
 # Python
 __pycache__/
 *.pyc
+
+# Flutter DevTools
+devtools_options.yaml

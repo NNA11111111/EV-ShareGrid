@@ -24,6 +24,8 @@ def test_catalog_seed_applies_migrations_before_seeding_existing_volume():
     command = " ".join(compose["services"]["catalog-seed"]["command"])
 
     assert command.index("python -m backend.migrations") < command.index("scripts/import_catalog.py")
+    assert command.index("scripts/import_catalog.py") < command.index("scripts/generate_checkin_history.py")
+    assert "--if-missing" in command
     dockerfile = (ROOT / "backend" / "Dockerfile").read_text(encoding="utf-8")
     assert "COPY database/migrations /app/database/migrations" in dockerfile
 
