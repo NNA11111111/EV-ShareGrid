@@ -181,3 +181,41 @@ def test_migration_moves_a_sequence_left_behind_by_an_old_seed(pg_database_url, 
         cursor.execute("SELECT pg_sequence_last_value(pg_get_serial_sequence('port', 'port_id'))")
         assert cursor.fetchone()[0] == 5000
     db_conn.commit()
+
+
+def test_scenario_seed_keeps_forecast_history_scenario_and_is_idempotent(seed_db_config, db_conn):
+    with db_conn.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO simulation_scenario (name, source_type, active_requests) "
+            "VALUES ('FORECAST_HISTORY_SIM', 'SIMULATED', 22286) RETURNING scenario_id"
+        )
+        history_id = cursor.fetchone()[0]
+    db_conn.commit()
+
+    generate_100k_data.seed_simulation_scenarios()
+    generate_100k_data.seed_simulation_scenarios()
+
+    with db_conn.cursor() as cursor:
+        cursor.execute("SELECT name, active_requests FROM simulation_scenario WHERE scenario_id = %s", (history_id,))
+        assert cursor.fetchone() == ("FORECAST_HISTORY_SIM", 22286)
+        cursor.execute(
+            "SELECT active_requests, COUNT(*) FROM simulation_scenario "
+            "WHERE name LIKE 'Kịch bản Thực nghiệm %%' GROUP BY active_requests ORDER BY active_requests"
+        )
+        assert cursor.fetchall() == [(size, 1) for size in generate_100k_data.SCENARIOS]
+    assert _sequence_gaps(db_conn, {"simulation_scenario": "scenario_id"}) == {}
+
+
+def test_registered_file_scenarios_are_runnable(seed_db_config, db_conn):
+    from backend.routes import admin_benchmark
+    from scripts.register_benchmark_scenarios import register_benchmark_scenarios, scenario_sizes
+
+    sizes = scenario_sizes()
+    assert sizes == generate_100k_data.SCENARIOS
+    with db_conn.cursor() as cursor:
+        registered = register_benchmark_scenarios(cursor, sizes)
+    db_conn.commit()
+
+    assert sorted(registered) == sizes
+    for size in sizes:
+        assert admin_benchmark._scenario_kind({}, size) == (True, "SCENARIO_FILE")

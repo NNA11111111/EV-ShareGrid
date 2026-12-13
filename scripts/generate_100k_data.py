@@ -18,7 +18,6 @@ DATA_DIR = os.path.join(BASE_DIR, "data")
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-from backend.migrations import sync_id_sequences  # noqa: E402
 
 DB_CONFIG = {
     "dbname": os.environ.get("POSTGRES_DB", "ev_sharegrid"),
@@ -413,19 +412,14 @@ def generate_scenario_files():
 
 
 def seed_simulation_scenarios():
-    """Ghi các kịch bản (ID cố định 1..N) và đẩy sequence lên sau ID đã nạp."""
     from contextlib import closing
 
     import psycopg2
 
+    from scripts.register_benchmark_scenarios import register_benchmark_scenarios
+
     with closing(psycopg2.connect(**DB_CONFIG)) as conn, conn, conn.cursor() as cur:
-        for sc_id, req_count in enumerate(SCENARIOS, start=1):
-            cur.execute("""
-                INSERT INTO simulation_scenario (scenario_id, name, registry_users, active_requests)
-                VALUES (%s, %s, 100000, %s)
-                ON CONFLICT (scenario_id) DO UPDATE SET active_requests = EXCLUDED.active_requests;
-            """, (sc_id, f"Kịch bản Thực nghiệm {req_count} requests", req_count))
-        sync_id_sequences(cur, {"simulation_scenario": "scenario_id"})
+        register_benchmark_scenarios(cur, SCENARIOS)
 
 
 def generate_100k_dataset():
