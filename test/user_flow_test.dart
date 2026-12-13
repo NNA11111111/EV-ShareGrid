@@ -114,7 +114,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.text('Trạm 24'), findsOneWidget);
-    await tester.tap(find.text('Sạc ngay: rời lúc, cần %'));
+    await tester.tap(find.byKey(const ValueKey('quick-charge')));
     await tester.pumpAndSettle();
 
     final booking = tester.widget<BookingScreen>(find.byType(BookingScreen));

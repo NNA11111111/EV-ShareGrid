@@ -17,6 +17,7 @@ class AppButton extends StatelessWidget {
     this.expand = true,
     this.radius = 14,
     this.fontSize = 16,
+    this.maxLines = 1,
   });
 
   final String label;
@@ -28,6 +29,7 @@ class AppButton extends StatelessWidget {
   final bool expand;
   final double radius;
   final double fontSize;
+  final int maxLines;
 
   @override
   Widget build(BuildContext context) {
@@ -54,6 +56,8 @@ class AppButton extends StatelessWidget {
         Flexible(
           child: Text(
             label,
+            maxLines: maxLines,
+            textAlign: maxLines > 1 ? TextAlign.center : null,
             overflow: TextOverflow.ellipsis,
             style: AppFonts.body(
               size: fontSize,

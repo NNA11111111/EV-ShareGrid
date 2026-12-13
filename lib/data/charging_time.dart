@@ -1,4 +1,36 @@
 const vietnamOffset = Duration(hours: 7);
+const chargingSlot = Duration(minutes: 15);
+const quickChargeStay = Duration(hours: 2);
+const defaultSocTarget = 80;
+
+DateTime floorToChargingSlot(DateTime instant) {
+  final t = instant.toUtc();
+  return DateTime.utc(
+    t.year,
+    t.month,
+    t.day,
+    t.hour,
+    t.minute - t.minute % chargingSlot.inMinutes,
+  );
+}
+
+DateTime quickChargeArrival(DateTime now) =>
+    floorToChargingSlot(now).add(chargingSlot);
+
+DateTime quickChargeDeparture(DateTime now) =>
+    quickChargeArrival(now).add(quickChargeStay);
+
+int vehicleSocTarget(Map<String, dynamic>? user) {
+  final vehicles = user?['vehicles'];
+  if (vehicles is! List) return defaultSocTarget;
+  final list = vehicles.whereType<Map>().toList();
+  if (list.isEmpty) return defaultSocTarget;
+  final vehicle = list.firstWhere(
+    (v) => v['is_default'] == true,
+    orElse: () => list.first,
+  );
+  return (vehicle['default_soc_target'] as num?)?.round() ?? defaultSocTarget;
+}
 
 /// Vietnam calendar and clock fields, independent of the device time zone.
 DateTime vietnamWallTime(DateTime instant) =>

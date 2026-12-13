@@ -127,7 +127,12 @@ class _StationDetailScreenState extends State<StationDetailScreen> {
                   Expanded(
                     flex: 3,
                     child: AppButton(
-                      label: 'Sạc ngay: rời lúc, cần %',
+                      key: const ValueKey('quick-charge'),
+                      label:
+                          'Sạc ngay\nRời '
+                          '${formatVietnamTime(quickChargeDeparture(DateTime.now()))}'
+                          ' · cần ${vehicleSocTarget(_api.currentUser)}%',
+                      maxLines: 2,
                       icon: AppIcons.ai,
                       radius: 999,
                       fontSize: 13,
